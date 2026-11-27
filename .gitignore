@@ -1,0 +1,11 @@
+# 本地私有配置：含服务器明文密码，禁止提交
+get-log/config/config.psd1
+
+# 运行日志与抓取结果
+get-log/logs/
+*.err
+
+# 编辑器 / 系统
+.vscode/
+Thumbs.db
+desktop.ini
