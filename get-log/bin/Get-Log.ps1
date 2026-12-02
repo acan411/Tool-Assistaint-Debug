@@ -16,6 +16,11 @@ if ((Split-Path -Leaf $PSScriptRoot) -ieq 'bin') { $script:AppRoot = Split-Path 
 $script:ConfigPath = Join-Path (Join-Path $script:AppRoot 'config') 'config.psd1'
 $script:Config     = $null
 $script:Running    = @{}
+$script:RunningCap = @{}
+$script:DownloadCancelled = $false
+$script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
+$script:StopProgressLabel = $null
+$script:Closing = $false
 $script:LogDir     = Join-Path $script:AppRoot 'logs'
 $script:LogConfigPath = Join-Path (Join-Path $script:AppRoot 'config') 'log.config.psd1'
 
@@ -175,6 +180,16 @@ function Normalize-Config {
 
     if ($null -eq $Cfg['localRoot']) { $Cfg['localRoot'] = '' }
 
+    # 抓包配置：远端 pcap 目录、网卡、过滤表达式
+    $capCfg = $Cfg['capture']
+    if ($null -eq $capCfg) {
+        $Cfg['capture'] = @{ remoteDir = '/tmp'; iface = 'any'; filter = '' }
+    } else {
+        if ([string]::IsNullOrEmpty([string]$capCfg['remoteDir'])) { $capCfg['remoteDir'] = '/tmp' }
+        if ([string]::IsNullOrEmpty([string]$capCfg['iface'])) { $capCfg['iface'] = 'any' }
+        if ($null -eq $capCfg['filter']) { $capCfg['filter'] = '' }
+    }
+
     if ($null -ne $Cfg['servers']) {
         foreach ($key in @($Cfg['servers'].Keys)) {
             $srv = $Cfg['servers'][$key]
@@ -266,6 +281,16 @@ function Build-SshArgumentLine {
 function Test-Config {
     param($Cfg)
     $problems = @()
+    $capCfg = $Cfg['capture']
+    if ($null -ne $capCfg) {
+        $capDir = [string]$capCfg['remoteDir']
+        if ([string]::IsNullOrEmpty($capDir)) {
+            $problems += '抓包远程目录不能为空'
+        } elseif ($capDir -notmatch '^/') {
+            $problems += '抓包远程目录必须是 Linux 绝对路径：' + $capDir
+        }
+        if ([string]::IsNullOrEmpty([string]$capCfg['iface'])) { $problems += '抓包网卡不能为空' }
+    }
     if ([string]::IsNullOrEmpty([string]$Cfg['localRoot'])) { $problems += '缺少 localRoot' }
     if ($problems.Count -gt 0) { return @($problems) }
 
@@ -397,6 +422,7 @@ function New-DefaultConfig {
     $root = Join-Path (Join-Path $script:AppRoot 'logs') 'captured'
     return @{
         localRoot = $root
+        capture   = @{ remoteDir = '/tmp'; iface = 'any'; filter = '' }
         servers   = @{}
         services  = @()
         groups    = @(
@@ -433,6 +459,7 @@ function Load-Config {
 
     $script:Config = $cfg
     Fill-ServiceList
+    Fill-CaptureList
     Write-Log 'INFO' ('配置加载成功：' + @($cfg['servers'].Keys).Count + ' 台服务器 / ' + @($cfg['services']).Count + ' 个服务 / ' + @($cfg['groups']).Count + ' 个分组')
     return $true
 }
@@ -448,6 +475,7 @@ function Start-Capture {
 
     $started = 0
     $problems = New-Object System.Collections.Generic.List[string]
+    $syncServers = New-Object System.Collections.Generic.List[string]
 
     foreach ($groupNode in $treeView.Nodes) {
         foreach ($item in $groupNode.Nodes) {
@@ -505,6 +533,7 @@ function Start-Capture {
                 -NoNewWindow -PassThru -ErrorAction Stop
 
             $script:Running[$key] = [pscustomobject]@{ Proc = $proc }
+            if (-not $syncServers.Contains([string]$parts[2])) { $syncServers.Add([string]$parts[2]) }
             $started++
             Write-Log 'INFO' ('开始抓取 ' + $label + ' PID=' + $proc.Id + ' 输出=' + $logFile)
             Write-Log 'DEBUG' ('ssh ' + $argLine)
@@ -521,6 +550,9 @@ function Start-Capture {
     if ($problems.Count -gt 0) {
         [void][System.Windows.Forms.MessageBox]::Show(($problems -join "`r`n"), '启动失败', 'OK', 'Warning')
     }
+    if ($chkSyncCapture.Checked -and $syncServers.Count -gt 0) {
+        [void](Start-CaptureJob -ServerIds $syncServers -Origin 'log')
+    }
     Refresh-Status
 }
 
@@ -535,6 +567,7 @@ function Stop-Capture {
         }
         $script:Running.Remove($key)
     }
+    [void](Stop-CaptureEntries 'log')
     if ($stopped -gt 0) { Write-Log 'INFO' ('已停止 ' + $stopped + ' 个抓取进程') }
     Refresh-Status
 }
@@ -574,11 +607,645 @@ function Refresh-Status {
     }
     $toggleText = if ($running -gt 0) { '停止' } else { '开始' }
     if ($btnToggle.Text -ne $toggleText) { $btnToggle.Text = $toggleText }
-    if ($total -eq 0) {
-        $lblMsg.Text = '暂无抓取组合，点击「编辑配置」到「分组」页添加'
+    $capRunning = $script:RunningCap.Count
+    $capTotal = $script:CapBase.Count
+    if ($total -eq 0 -and $capTotal -eq 0) {
+        $lblMsg.Text = '暂无抓取组合与服务器，点击「编辑配置」添加'
         return
     }
-    $lblMsg.Text = '配置：' + $script:ConfigPath + '    运行中：' + $running + ' / ' + $total
+    $lblMsg.Text = '配置：' + $script:ConfigPath + '    日志：' + $running + ' / ' + $total + '    抓包：' + $capRunning + ' / ' + $capTotal
+}
+
+# ---------------- 抓包 ----------------
+
+function Get-CaptureSettings {
+    $cap = $null
+    if ($null -ne $script:Config) { $cap = $script:Config['capture'] }
+    $remoteDir = '/tmp'
+    $iface = 'any'
+    $filter = ''
+    if ($null -ne $cap) {
+        if (-not [string]::IsNullOrEmpty([string]$cap['remoteDir'])) { $remoteDir = [string]$cap['remoteDir'] }
+        if (-not [string]::IsNullOrEmpty([string]$cap['iface'])) { $iface = [string]$cap['iface'] }
+        $filter = [string]$cap['filter']
+    }
+    return @{ remoteDir = $remoteDir.TrimEnd('/'); iface = $iface; filter = $filter }
+}
+
+function Get-CaptureLabel {
+    param($Srv)
+    $h = [string]$Srv['host']
+    if ($h -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') { return $Matches[4] }
+    $safe = $h -replace '[^0-9A-Za-z\-]', '_'
+    if ([string]::IsNullOrEmpty($safe)) { $safe = 'host' }
+    return $safe
+}
+
+function Get-LocalPcapDir {
+    $rootText = ''
+    if ($null -ne $script:Config) { $rootText = [string]$script:Config['localRoot'] }
+    $rootText = Resolve-Template $rootText '' ''
+    if ([string]::IsNullOrEmpty($rootText)) { $rootText = Join-Path $script:AppRoot 'logs\captured' }
+    return (Join-Path ($rootText -replace '/', '\') 'pcap')
+}
+
+function Get-LocalPcapPath {
+    param($Srv)
+    return (Join-Path (Get-LocalPcapDir) ((Get-CaptureLabel $Srv) + '.pcap'))
+}
+
+function Get-RemotePcapPath {
+    param($Srv)
+    $cap = Get-CaptureSettings
+    return ($cap['remoteDir'] + '/' + (Get-CaptureLabel $Srv) + '.pcap')
+}
+
+function Get-RemotePidPath {
+    param($Srv)
+    $cap = Get-CaptureSettings
+    return ($cap['remoteDir'] + '/' + (Get-CaptureLabel $Srv) + '.pid')
+}
+
+function New-RemoteScriptFile {
+    param([string]$Text)
+    $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('getlog_' + [guid]::NewGuid().ToString('N') + '.sh'))
+    [IO.File]::WriteAllText($path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    return $path
+}
+
+function Set-SshAuthEnv {
+    param($Srv)
+    $usePassword = ([string]$Srv['auth'] -eq 'password') -and (-not [string]::IsNullOrEmpty([string]$Srv['password']))
+    if ($usePassword) {
+        $askpass = Join-Path $PSScriptRoot 'askpass.cmd'
+        if (Test-Path -LiteralPath $askpass) {
+            $env:SSH_ASKPASS = $askpass
+            $env:SSH_ASKPASS_REQUIRE = 'force'
+        }
+        $env:LOGPASS = [string]$Srv['password']
+        return $true
+    }
+    Remove-Item Env:LOGPASS -ErrorAction SilentlyContinue
+    return $false
+}
+
+function Get-SshTarget {
+    param($Srv)
+    $target = [string]$Srv['host']
+    if (-not [string]::IsNullOrEmpty([string]$Srv['user'])) { $target = [string]$Srv['user'] + '@' + $target }
+    return $target
+}
+
+function Build-SshOptionArgs {
+    param($Srv, [string]$PortFlag = '-p')
+    $parts = New-Object System.Collections.Generic.List[string]
+    $usePassword = ([string]$Srv['auth'] -eq 'password') -and (-not [string]::IsNullOrEmpty([string]$Srv['password']))
+    if ($usePassword) {
+        $parts.Add('-o'); $parts.Add('StrictHostKeyChecking=accept-new')
+        $parts.Add('-o'); $parts.Add('NumberOfPasswordPrompts=1')
+    } else {
+        $parts.Add('-o'); $parts.Add('BatchMode=yes')
+    }
+    $parts.Add('-o'); $parts.Add('ConnectTimeout=10')
+    if ($null -ne $Srv['port'] -and [string]$Srv['port'] -ne '') {
+        $parts.Add($PortFlag); $parts.Add([string]$Srv['port'])
+    }
+    if (-not [string]::IsNullOrEmpty([string]$Srv['identity'])) {
+        $parts.Add('-i'); $parts.Add('"' + [string]$Srv['identity'] + '"')
+    }
+    return ,$parts
+}
+
+function Get-TempErrFile {
+    return (Join-Path ([IO.Path]::GetTempPath()) ('getlog_' + [guid]::NewGuid().ToString('N') + '.err'))
+}
+
+function Get-ErrSummary {
+    param([string]$Path)
+    try {
+        if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path)) { return '' }
+        $text = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+        if ([string]::IsNullOrEmpty($text)) { return '' }
+        $text = $text.Trim()
+        if ($text.Length -gt 300) { $text = $text.Substring(0, 300) }
+        return $text.Replace("`r", ' ').Replace("`n", ' ')
+    } catch {
+        return ''
+    }
+}
+
+function Format-ByteSize {
+    param([double]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
+    return ('{0:N0} B' -f $Bytes)
+}
+
+function New-TransferDialog {
+    param([string[]]$Names)
+
+    $rowH = 40
+    $panelH = [int]([Math]::Min(($Names.Count * $rowH), 280))
+    if ($panelH -lt $rowH) { $panelH = $rowH }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '正在下载抓包文件'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ControlBox = $false
+    $dlg.TopMost = $true
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.ShowInTaskbar = $false
+    $dlg.ClientSize = New-Object System.Drawing.Size(500, (60 + $panelH + 46))
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Location = New-Object System.Drawing.Point(16, 12)
+    $title.Size = New-Object System.Drawing.Size(468, 20)
+    $title.Text = '正在结束服务器上的抓包…'
+
+    $panel = New-Object System.Windows.Forms.Panel
+    $panel.Location = New-Object System.Drawing.Point(12, 38)
+    $panel.Size = New-Object System.Drawing.Size(476, $panelH)
+    $panel.AutoScroll = $true
+
+    $rows = @()
+    $y = 0
+    foreach ($name in $Names) {
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Location = New-Object System.Drawing.Point(4, $y)
+        $lbl.Size = New-Object System.Drawing.Size(450, 16)
+        $lbl.Text = [string]$name + '  等待中'
+
+        $bar = New-Object System.Windows.Forms.ProgressBar
+        $bar.Location = New-Object System.Drawing.Point(4, ($y + 18))
+        $bar.Size = New-Object System.Drawing.Size(450, 14)
+        $bar.Minimum = 0
+        $bar.Maximum = 100
+        $bar.Value = 0
+        $bar.Style = 'Marquee'
+        $bar.MarqueeAnimationSpeed = 30
+
+        $panel.Controls.Add($lbl)
+        $panel.Controls.Add($bar)
+        $rows += [pscustomobject]@{ Label = $lbl; Bar = $bar }
+        $y += $rowH
+    }
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = '取消'
+    $btnCancel.Size = New-Object System.Drawing.Size(80, 28)
+    $btnCancel.Location = New-Object System.Drawing.Point(408, (44 + $panelH + 6))
+
+    $dlg.Controls.Add($title)
+    $dlg.Controls.Add($panel)
+    $dlg.Controls.Add($btnCancel)
+
+    return [pscustomobject]@{ Form = $dlg; Title = $title; Rows = $rows; Cancel = $btnCancel }
+}
+
+function Start-CaptureJob {
+    param($ServerIds, [string]$Origin = 'cap')
+    if ($null -eq $script:Config) { return 0 }
+
+    $sshExe = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if ($null -eq $sshExe) {
+        [void][System.Windows.Forms.MessageBox]::Show('未找到 ssh.exe，请先安装 OpenSSH 客户端。', '缺少依赖', 'OK', 'Warning')
+        return 0
+    }
+
+    $cap = Get-CaptureSettings
+    $started = 0
+    $problems = New-Object System.Collections.Generic.List[string]
+
+    foreach ($sid in @($ServerIds)) {
+        $sid = [string]$sid
+        if ([string]::IsNullOrEmpty($sid)) { continue }
+        if ($script:RunningCap.ContainsKey($sid)) { continue }
+        $srv = Find-Server $script:Config $sid
+        if ($null -eq $srv) { continue }
+        if ([string]::IsNullOrEmpty([string]$srv['host'])) { continue }
+
+        $srvName = [string]$srv['name']
+        if ([string]::IsNullOrEmpty($srvName)) { $srvName = $sid }
+
+        $remotePath = Get-RemotePcapPath $srv
+        $remotePidPath = Get-RemotePidPath $srv
+        $localPath = Get-LocalPcapPath $srv
+        $escapedDir = $cap['remoteDir'].Replace("'", "'\''")
+        $escapedPath = $remotePath.Replace("'", "'\''")
+        $escapedPid = $remotePidPath.Replace("'", "'\''")
+        $tcpCmd = "tcpdump -i '" + [string]$cap['iface'] + "' -s 0 -U -w '" + $escapedPath + "'"
+        if (-not [string]::IsNullOrEmpty([string]$cap['filter'])) {
+            $tcpCmd = $tcpCmd + " '" + ([string]$cap['filter']).Replace("'", "'\''") + "'"
+        }
+        $scriptTemplate = @'
+mkdir -p '__DIR__' 2>/dev/null
+__TCP__ &
+TP=$!
+echo $TP > '__PID__'
+trap "kill -INT $TP; wait $TP; rm -f '__PID__'; exit 0" HUP INT TERM
+wait $TP
+rm -f '__PID__'
+'@
+        $scriptText = $scriptTemplate.Replace('__TCP__', $tcpCmd).Replace('__DIR__', $escapedDir).Replace('__PID__', $escapedPid)
+
+        $scriptFile = ''
+        try {
+            [void](Set-SshAuthEnv $srv)
+            $parts = Build-SshOptionArgs $srv '-p'
+            $parts.Add((Get-SshTarget $srv))
+            $parts.Add('sh -s')
+            $scriptFile = New-RemoteScriptFile $scriptText
+            $errFile = Get-TempErrFile
+            $proc = Start-Process -FilePath $sshExe.Source -ArgumentList ($parts -join ' ') `
+                -RedirectStandardInput $scriptFile -RedirectStandardOutput 'NUL' -RedirectStandardError $errFile -NoNewWindow -PassThru -ErrorAction Stop
+            $script:RunningCap[$sid] = [pscustomobject]@{
+                Proc = $proc
+                Origin = $Origin
+                Name = $srvName
+                RemotePath = $remotePath
+                RemotePidPath = $remotePidPath
+                LocalPath = $localPath
+                ErrFile = $errFile
+                StartScript = $scriptFile
+            }
+            $started++
+            Write-Log 'INFO' ('开始抓包 ' + $srvName + ' PID=' + $proc.Id + ' 远端=' + $remotePath)
+        } catch {
+            if (-not [string]::IsNullOrEmpty($scriptFile)) { Remove-Item -LiteralPath $scriptFile -Force -ErrorAction SilentlyContinue }
+            Write-Log 'ERROR' ('抓包启动失败 ' + $srvName + '：' + $_.Exception.ToString())
+            $problems.Add($srvName + '：' + $_.Exception.Message)
+        }
+    }
+
+    if ($problems.Count -gt 0) {
+        [void][System.Windows.Forms.MessageBox]::Show(($problems -join "`r`n"), '抓包启动失败', 'OK', 'Warning')
+    }
+    return $started
+}
+
+function Start-PcapDownload {
+    param($Target, $ScpExe)
+
+    $leaf = ''
+    if (-not [string]::IsNullOrEmpty([string]$Target.Entry.LocalPath)) { $leaf = Split-Path -Leaf ([string]$Target.Entry.LocalPath) }
+    $localPath = [string]$Target.Entry.LocalPath
+    $localDir = Split-Path -Parent $localPath
+    try {
+        if (-not [string]::IsNullOrEmpty($localDir) -and -not (Test-Path -LiteralPath $localDir)) {
+            New-Item -ItemType Directory -Path $localDir -Force | Out-Null
+        }
+        [void](Set-SshAuthEnv $Target.Srv)
+        $parts = Build-SshOptionArgs $Target.Srv '-P'
+        $parts.Add((Get-SshTarget $Target.Srv) + ':' + [string]$Target.Entry.RemotePath)
+        $parts.Add('"' + $localPath + '"')
+        $errFile = Get-TempErrFile
+        $proc = Start-Process -FilePath $ScpExe.Source -ArgumentList ($parts -join ' ') `
+            -RedirectStandardOutput 'NUL' -RedirectStandardError $errFile -NoNewWindow -PassThru -ErrorAction Stop
+        $Target.ScpProc = $proc
+        $Target.ScpErr = $errFile
+        $Target.Stage = 'download'
+        if ($Target.Size -gt 0) {
+            $Target.Row.Bar.Style = 'Continuous'
+            $Target.Row.Bar.Value = 0
+            $Target.Row.Label.Text = $leaf + '  0 B / ' + (Format-ByteSize ([double]$Target.Size)) + '  0%'
+        } else {
+            $Target.Row.Bar.Style = 'Marquee'
+            $Target.Row.Bar.MarqueeAnimationSpeed = 30
+            $Target.Row.Label.Text = $leaf + '  下载中…'
+        }
+        return $true
+    } catch {
+        Write-Log 'ERROR' ('启动下载失败 ' + $Target.Entry.Name + '：' + $_.Exception.ToString())
+        $Target.Stage = 'failed'
+        $Target.FailReason = $Target.Entry.Name + '：' + $_.Exception.Message
+        $Target.Row.Label.Text = $leaf + '  启动失败'
+        return $false
+    }
+}
+
+function Stop-CaptureEntries {
+    param([string]$Origin = '')
+
+    $targets = New-Object System.Collections.Generic.List[object]
+    foreach ($sid in @($script:RunningCap.Keys)) {
+        $entry = $script:RunningCap[$sid]
+        if ($null -eq $entry) { continue }
+        if (-not [string]::IsNullOrEmpty($Origin) -and [string]$entry.Origin -ne $Origin) { continue }
+        [void]$targets.Add([pscustomobject]@{
+            Id = [string]$sid
+            Entry = $entry
+            Srv = (Find-Server $script:Config $sid)
+            Size = 0
+            LocalSize = 0
+            Stage = 'pending'
+            KillStatProc = $null
+            KillStatErr = ''
+            SizeOut = ''
+            Deadline = [datetime]::MinValue
+            ScpProc = $null
+            ScpErr = ''
+            FailReason = ''
+            Row = $null
+        })
+    }
+    if ($targets.Count -eq 0) { return 0 }
+
+    $script:DownloadCancelled = $false
+    $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
+    $stopped = 0
+    $failed = New-Object System.Collections.Generic.List[string]
+    $tempFiles = New-Object System.Collections.Generic.List[string]
+
+    $names = @()
+    foreach ($t in $targets) { $names += [string]$t.Entry.Name }
+    $ui = New-TransferDialog $names
+    $script:StopProgressLabel = $ui.Title
+    $ui.Cancel.Add_Click({
+        $script:DownloadCancelled = $true
+        foreach ($p in @($script:CurrentScpProcs)) {
+            if ($null -ne $p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        }
+        if ($null -ne $script:StopProgressLabel) { $script:StopProgressLabel.Text = '正在取消…' }
+        [System.Windows.Forms.Application]::DoEvents()
+    })
+
+    $wasEnabled = $form.Enabled
+    $wasTimerEnabled = $timer.Enabled
+    $timer.Stop()
+    $form.Enabled = $false
+    $ui.Form.Owner = $form
+    $ui.Form.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $total = $targets.Count
+    $sshExe = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    $scpExe = Get-Command scp.exe -ErrorAction SilentlyContinue
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+
+    try {
+        # 每台各自独立推进：结束抓包 -> 取大小 -> 下载，互不等待
+        $idx = 0
+        foreach ($t in $targets) {
+            $t.Row = $ui.Rows[$idx]
+            $idx++
+            $leaf = ''
+            if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath)) { $leaf = Split-Path -Leaf ([string]$t.Entry.LocalPath) }
+
+            try { if (-not $t.Entry.Proc.HasExited) { Stop-Process -Id $t.Entry.Proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            if (-not [string]::IsNullOrEmpty([string]$t.Entry.ErrFile)) { Remove-Item -LiteralPath $t.Entry.ErrFile -Force -ErrorAction SilentlyContinue }
+            if (-not [string]::IsNullOrEmpty([string]$t.Entry.StartScript)) { $tempFiles.Add([string]$t.Entry.StartScript) }
+            $script:RunningCap.Remove($t.Id)
+
+            if ($null -eq $t.Srv) {
+                $t.Stage = 'failed'
+                $t.FailReason = $t.Entry.Name + '：服务器配置已不存在'
+                $t.Row.Label.Text = $leaf + '  无法下载（服务器缺失）'
+                continue
+            }
+            if ($null -eq $sshExe -or $null -eq $scpExe) {
+                $t.Stage = 'failed'
+                $t.FailReason = $t.Entry.Name + '：未找到 ssh.exe 或 scp.exe'
+                $t.Row.Label.Text = $leaf + '  缺少 ssh/scp'
+                continue
+            }
+
+            $t.Row.Label.Text = $leaf + '  结束抓包中…'
+            try {
+                [void](Set-SshAuthEnv $t.Srv)
+                $parts = Build-SshOptionArgs $t.Srv '-p'
+                $parts.Add((Get-SshTarget $t.Srv))
+                $pattern = '^tcpdump .*' + [regex]::Escape([string]$t.Entry.RemotePath)
+                $escapedPath = ([string]$t.Entry.RemotePath).Replace("'", "'\''")
+                $pidPath = [string]$t.Entry.RemotePidPath
+                if ([string]::IsNullOrEmpty($pidPath)) { $pidPath = Get-RemotePidPath $t.Srv }
+                $escapedPid = $pidPath.Replace("'", "'\''")
+                $stopTemplate = @'
+PIDF='__PIDF__'
+if [ -f "$PIDF" ]; then
+  TP=$(cat "$PIDF")
+  kill -INT $TP 2>/dev/null
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 $TP 2>/dev/null || break
+    sleep 0.3
+  done
+  kill -TERM $TP 2>/dev/null
+  sleep 0.5
+  kill -9 $TP 2>/dev/null
+  rm -f "$PIDF"
+fi
+if pgrep -f '__PATTERN__' >/dev/null 2>&1; then
+  pkill -INT -f '__PATTERN__' 2>/dev/null
+  sleep 0.5
+  pkill -9 -f '__PATTERN__' 2>/dev/null
+fi
+stat -c %s '__PATH__'
+'@
+                $stopScript = $stopTemplate.Replace('__PIDF__', $escapedPid).Replace('__PATTERN__', $pattern).Replace('__PATH__', $escapedPath)
+                $parts.Add('sh -s')
+                $t.SizeOut = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('getlog_' + [guid]::NewGuid().ToString('N') + '.out'))
+                $t.KillStatErr = Get-TempErrFile
+                $stopScriptFile = New-RemoteScriptFile $stopScript
+                $tempFiles.Add($t.SizeOut)
+                $tempFiles.Add($t.KillStatErr)
+                $tempFiles.Add($stopScriptFile)
+                $t.KillStatProc = Start-Process -FilePath $sshExe.Source -ArgumentList ($parts -join ' ') `
+                    -RedirectStandardInput $stopScriptFile -RedirectStandardOutput $t.SizeOut -RedirectStandardError $t.KillStatErr -NoNewWindow -PassThru -ErrorAction Stop
+                $t.Deadline = (Get-Date).AddSeconds(8)
+                $t.Stage = 'killstat'
+                [void]$script:CurrentScpProcs.Add($t.KillStatProc)
+            } catch {
+                Write-Log 'ERROR' ('结束抓包失败 ' + $t.Entry.Name + '：' + $_.Exception.ToString())
+                $t.Stage = 'failed'
+                $t.FailReason = $t.Entry.Name + '：' + $_.Exception.Message
+                $t.Row.Label.Text = $leaf + '  结束失败'
+            }
+        }
+
+        while ($true) {
+            if ($script:DownloadCancelled) { break }
+            $done = 0
+            foreach ($t in $targets) {
+                $leaf = ''
+                if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath)) { $leaf = Split-Path -Leaf ([string]$t.Entry.LocalPath) }
+
+                if ($t.Stage -eq 'killstat') {
+                    $exited = $false
+                    try { $exited = $t.KillStatProc.HasExited } catch { $exited = $true }
+                    if (-not $exited -and (Get-Date) -gt $t.Deadline) {
+                        Write-Log 'WARN' ('结束抓包超时：' + $t.Entry.Name)
+                        try { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+                        $exited = $true
+                    }
+                    if ($exited) {
+                        $txt = ''
+                        try { if (Test-Path -LiteralPath $t.SizeOut) { $txt = ([IO.File]::ReadAllText($t.SizeOut)).Trim() } } catch { }
+                        $val = 0L
+                        if ([long]::TryParse($txt, [ref]$val) -and $val -gt 0) { $t.Size = $val }
+                        if (Start-PcapDownload $t $scpExe) { [void]$script:CurrentScpProcs.Add($t.ScpProc) }
+                    }
+                } elseif ($t.Stage -eq 'download') {
+                    $exited = $false
+                    try { $exited = $t.ScpProc.HasExited } catch { $exited = $true }
+                    $bytes = 0
+                    try {
+                        if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath) -and (Test-Path -LiteralPath $t.Entry.LocalPath)) {
+                            $bytes = (Get-Item -LiteralPath $t.Entry.LocalPath -ErrorAction Stop).Length
+                        }
+                    } catch { $bytes = 0 }
+                    $t.LocalSize = $bytes
+                    if (-not $exited) {
+                        if ($t.Size -gt 0) {
+                            $pct = [int][Math]::Floor($bytes * 100.0 / $t.Size)
+                            if ($pct -gt 100) { $pct = 100 }
+                            if ($pct -lt 0) { $pct = 0 }
+                            $t.Row.Bar.Style = 'Continuous'
+                            $t.Row.Bar.Value = $pct
+                            $t.Row.Label.Text = $leaf + '  ' + (Format-ByteSize $bytes) + ' / ' + (Format-ByteSize ([double]$t.Size)) + '  ' + $pct + '%'
+                        } else {
+                            $t.Row.Label.Text = $leaf + '  已下载 ' + (Format-ByteSize $bytes)
+                        }
+                    } else {
+                        $ok = $false
+                        if ($bytes -gt 0) {
+                            if ($t.Size -gt 0) { $ok = ($bytes -ge $t.Size) } else { $ok = $true }
+                        }
+                        $t.Row.Bar.Style = 'Continuous'
+                        if ($ok) {
+                            $t.Stage = 'done'
+                            $t.Row.Bar.Value = 100
+                            if ($t.Size -gt 0) { $t.Row.Label.Text = $leaf + '  ' + (Format-ByteSize ([double]$t.Size)) + '  完成' } else { $t.Row.Label.Text = $leaf + '  完成（' + (Format-ByteSize $bytes) + '）' }
+                            $stopped++
+                            Write-Log 'INFO' ('pcap 已下载：' + [string]$t.Entry.LocalPath + ' 大小=' + $bytes)
+                        } else {
+                            $t.Stage = 'failed'
+                            $t.Row.Bar.Value = 0
+                            $t.Row.Label.Text = $leaf + '  下载失败'
+                            $t.FailReason = $t.Entry.Name + '（' + [string]$t.Entry.RemotePath + '）本地大小=' + $bytes + '/' + $t.Size + ' ' + (Get-ErrSummary $t.ScpErr)
+                            Write-Log 'ERROR' ('下载 pcap 失败 ' + $t.Entry.Name + ' 本地大小=' + $bytes + '/' + $t.Size + ' ' + (Get-ErrSummary $t.ScpErr))
+                        }
+                    }
+                }
+
+                if ($t.Stage -eq 'done' -or $t.Stage -eq 'failed') { $done++ }
+            }
+
+            $ui.Title.Text = '正在下载抓包文件（' + $done + '/' + $total + ' 已完成）'
+            if ($done -ge $total) { break }
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 150
+        }
+
+        if ($script:DownloadCancelled) {
+            foreach ($t in $targets) {
+                try { if ($null -ne $t.KillStatProc -and -not $t.KillStatProc.HasExited) { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+                try { if ($null -ne $t.ScpProc -and -not $t.ScpProc.HasExited) { Stop-Process -Id $t.ScpProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+                if ($t.Stage -eq 'download' -and -not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath) -and (Test-Path -LiteralPath $t.Entry.LocalPath)) {
+                    $sizeNow = 0
+                    try { $sizeNow = (Get-Item -LiteralPath $t.Entry.LocalPath).Length } catch { $sizeNow = 0 }
+                    $finished = ($t.Size -gt 0 -and $sizeNow -ge $t.Size)
+                    if (-not $finished) { Remove-Item -LiteralPath $t.Entry.LocalPath -Force -ErrorAction SilentlyContinue }
+                }
+            }
+        }
+    } finally {
+        foreach ($t in $targets) {
+            try { if ($null -ne $t.KillStatProc -and -not $t.KillStatProc.HasExited) { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            try { if ($null -ne $t.ScpProc -and -not $t.ScpProc.HasExited) { Stop-Process -Id $t.ScpProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            try { if ($null -ne $t.Entry.Proc -and -not $t.Entry.Proc.HasExited) { Stop-Process -Id $t.Entry.Proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            if (-not [string]::IsNullOrEmpty([string]$t.Entry.ErrFile)) { Remove-Item -LiteralPath $t.Entry.ErrFile -Force -ErrorAction SilentlyContinue }
+            if (-not [string]::IsNullOrEmpty([string]$t.FailReason)) { $failed.Add($t.FailReason) }
+            $script:RunningCap.Remove($t.Id)
+        }
+        foreach ($f in $tempFiles) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+        $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
+        $script:StopProgressLabel = $null
+        try { $ui.Form.Close() } catch { }
+        try { $ui.Form.Dispose() } catch { }
+        $form.Enabled = $wasEnabled
+        if ($wasTimerEnabled -and -not $script:Closing) { $timer.Start() }
+        if (-not $script:Closing) {
+            $form.BringToFront()
+            $form.Activate()
+        }
+        Write-Log 'DEBUG' ('停止抓包总耗时 ' + $sw.ElapsedMilliseconds + ' ms')
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    if ($script:DownloadCancelled) { Write-Log 'WARN' '用户取消了 pcap 下载' }
+    if ($failed.Count -gt 0) {
+        Write-Log 'WARN' ('pcap 下载失败：' + ($failed -join '；'))
+        if (-not $script:Closing) {
+            [void][System.Windows.Forms.MessageBox]::Show(($failed -join "`r`n"), '抓包文件下载失败', 'OK', 'Warning')
+        }
+    }
+    return $stopped
+}
+
+function Fill-CaptureList {
+    if ($null -eq $capTree) { return }
+    $script:CapBase = @{}
+    $capTree.BeginUpdate()
+    try {
+        $capTree.Nodes.Clear()
+        if ($null -eq $script:Config -or $null -eq $script:Config['servers']) { return }
+        foreach ($sid in @($script:Config['servers'].Keys)) {
+            $srv = $script:Config['servers'][$sid]
+            $srvName = [string]$srv['name']
+            if ([string]::IsNullOrEmpty($srvName)) { $srvName = [string]$sid }
+            $base = $srvName + ' (' + [string]$srv['host'] + ')  →  ' + (Get-RemotePcapPath $srv)
+            $script:CapBase[[string]$sid] = $base
+            $node = New-Object System.Windows.Forms.TreeNode($base + '  [未启动]')
+            $node.Tag = 'cap:' + [string]$sid
+            $node.Name = [string]$sid
+            $node.ForeColor = [System.Drawing.Color]::DimGray
+            [void]$capTree.Nodes.Add($node)
+        }
+    } finally {
+        $capTree.EndUpdate()
+    }
+}
+
+function Refresh-CapStatus {
+    if ($null -eq $capTree) { return }
+    $capTree.BeginUpdate()
+    try {
+        foreach ($node in $capTree.Nodes) {
+            $tag = [string]$node.Tag
+            if (-not $tag.StartsWith('cap:')) { continue }
+            $sid = $tag.Substring(4)
+            $base = [string]$script:CapBase[$sid]
+            $state = '未启动'
+            $color = [System.Drawing.Color]::DimGray
+            if ($script:RunningCap.ContainsKey($sid)) {
+                $entry = $script:RunningCap[$sid]
+                if ($entry.Proc.HasExited) {
+                    $state = '已断开 (code ' + $entry.Proc.ExitCode + ')'
+                    $color = [System.Drawing.Color]::Firebrick
+                    Write-Log 'WARN' ('抓包进程退出 ' + $sid + ' code=' + $entry.Proc.ExitCode + ' ' + (Get-ErrSummary ([string]$entry.ErrFile)))
+                    if (-not [string]::IsNullOrEmpty([string]$entry.ErrFile)) { Remove-Item -LiteralPath $entry.ErrFile -Force -ErrorAction SilentlyContinue }
+                    $script:RunningCap.Remove($sid)
+                } else {
+                    $state = '抓包中'
+                    $color = [System.Drawing.Color]::ForestGreen
+                }
+            }
+            $text = $base + '  [' + $state + ']'
+            if ($node.Text -cne $text) { $node.Text = $text }
+            if ($node.ForeColor -ne $color) { $node.ForeColor = $color }
+        }
+    } finally {
+        $capTree.EndUpdate()
+    }
+
+    $ownRunning = 0
+    foreach ($sid in @($script:RunningCap.Keys)) {
+        if ([string]$script:RunningCap[$sid].Origin -eq 'cap') { $ownRunning++ }
+    }
+    $capText = if ($ownRunning -gt 0) { '停止' } else { '开始' }
+    if ($null -ne $btnCapToggle -and $btnCapToggle.Text -ne $capText) { $btnCapToggle.Text = $capText }
 }
 
 # ---------------- 配置编辑 ----------------
@@ -654,6 +1321,13 @@ function ConvertTo-Psd1Text {
         $lines.Add('        }')
     }
     $lines.Add('    )')
+    $lines.Add('')
+    $lines.Add('    # 抓包：远端 pcap 目录、网卡、过滤表达式（过滤留空表示全量）')
+    $lines.Add('    capture = @{')
+    $lines.Add('        remoteDir = ' + (Format-Psd1Value ([string]$Cfg['capture']['remoteDir'])))
+    $lines.Add('        iface = ' + (Format-Psd1Value ([string]$Cfg['capture']['iface'])))
+    $lines.Add('        filter = ' + (Format-Psd1Value ([string]$Cfg['capture']['filter'])))
+    $lines.Add('    }')
     $lines.Add('}')
 
     return ($lines -join "`r`n")
@@ -731,8 +1405,16 @@ function New-EditorCopy {
         })
     }
 
+    $capCopy = @{ remoteDir = '/tmp'; iface = 'any'; filter = '' }
+    if ($null -ne $Cfg['capture']) {
+        $capCopy['remoteDir'] = [string]$Cfg['capture']['remoteDir']
+        $capCopy['iface'] = [string]$Cfg['capture']['iface']
+        $capCopy['filter'] = [string]$Cfg['capture']['filter']
+    }
+
     return @{
         localRoot = [string]$Cfg['localRoot']
+        capture = $capCopy
         servers = $servers
         services = $services
         groups = $groups
@@ -1155,6 +1837,7 @@ function Show-ConfigEditor {
     $script:EditServers = $copy['servers']
     $script:EditServices = $copy['services']
     $script:EditGroups = $copy['groups']
+    $script:EditCapture = $copy['capture']
     $script:EditGroupIndex = 0
     $script:EditSaved = $false
     $script:SuppressGroupSel = $false
@@ -1669,6 +2352,7 @@ function Show-ConfigEditor {
         if ($null -ne $curGroup -and $null -ne $script:GroupRootBox) { $curGroup['root'] = [string]$script:GroupRootBox.Text }
         $cfg = @{
             localRoot = $txtRoot.Text.Trim()
+            capture = $script:EditCapture
             servers = $script:EditServers
             services = @($script:EditServices)
             groups = @($script:EditGroups)
@@ -1712,11 +2396,27 @@ $form.StartPosition = 'CenterScreen'
 $root = New-Object System.Windows.Forms.TableLayoutPanel
 $root.Dock = 'Fill'
 $root.ColumnCount = 1
-$root.RowCount = 3
+$root.RowCount = 2
 [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 52)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
+
+$tabs = New-Object System.Windows.Forms.TabControl
+$tabs.Dock = 'Fill'
+$tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+# ---------- 抓日志页 ----------
+$tabLog = New-Object System.Windows.Forms.TabPage
+$tabLog.Text = '抓日志'
+$tabLog.Padding = New-Object System.Windows.Forms.Padding(4)
+
+$logLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$logLayout.Dock = 'Fill'
+$logLayout.ColumnCount = 1
+$logLayout.RowCount = 2
+[void]$logLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$logLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$logLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 52)))
 
 $treeView = New-Object System.Windows.Forms.TreeView
 $treeView.Dock = 'Fill'
@@ -1761,16 +2461,72 @@ $treeView.Add_AfterCheck({
     }
 })
 
-$bottom = New-Object System.Windows.Forms.FlowLayoutPanel
-$bottom.Dock = 'Fill'
-$bottom.FlowDirection = 'LeftToRight'
-$bottom.WrapContents = $false
-$bottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
+$logBottom = New-Object System.Windows.Forms.FlowLayoutPanel
+$logBottom.Dock = 'Fill'
+$logBottom.FlowDirection = 'LeftToRight'
+$logBottom.WrapContents = $false
+$logBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
 
 $btnToggle    = New-ToolbarButton '开始' 90
+$chkSyncCapture = New-Object System.Windows.Forms.CheckBox
+$chkSyncCapture.Text = '同时抓包'
+$chkSyncCapture.AutoSize = $true
+$chkSyncCapture.Margin = New-Object System.Windows.Forms.Padding(10, 10, 10, 4)
 $btnEdit      = New-ToolbarButton '编辑配置' 100
 $btnOpen      = New-ToolbarButton '打开日志目录' 120
 $btnLog       = New-ToolbarButton '本工具日志' 110
+
+$logBottom.Controls.Add($btnToggle)
+$logBottom.Controls.Add($chkSyncCapture)
+$logBottom.Controls.Add($btnEdit)
+$logBottom.Controls.Add($btnOpen)
+$logBottom.Controls.Add($btnLog)
+
+$logLayout.Controls.Add($treeView, 0, 0)
+$logLayout.Controls.Add($logBottom, 0, 1)
+$tabLog.Controls.Add($logLayout)
+
+# ---------- 抓包页 ----------
+$tabCap = New-Object System.Windows.Forms.TabPage
+$tabCap.Text = '抓包'
+$tabCap.Padding = New-Object System.Windows.Forms.Padding(4)
+
+$capLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$capLayout.Dock = 'Fill'
+$capLayout.ColumnCount = 1
+$capLayout.RowCount = 2
+[void]$capLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$capLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$capLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 52)))
+
+$capTree = New-Object System.Windows.Forms.TreeView
+$capTree.Dock = 'Fill'
+$capTree.CheckBoxes = $true
+$capTree.FullRowSelect = $true
+$capTree.HideSelection = $false
+$capTree.ShowLines = $false
+$capTree.ShowRootLines = $false
+$capTree.ShowNodeToolTips = $true
+$capTree.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+$script:CapBase = @{}
+
+$capBottom = New-Object System.Windows.Forms.FlowLayoutPanel
+$capBottom.Dock = 'Fill'
+$capBottom.FlowDirection = 'LeftToRight'
+$capBottom.WrapContents = $false
+$capBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
+
+$btnCapToggle = New-ToolbarButton '开始' 90
+$btnOpenPcap  = New-ToolbarButton '打开 pcap 目录' 130
+$capBottom.Controls.Add($btnCapToggle)
+$capBottom.Controls.Add($btnOpenPcap)
+
+$capLayout.Controls.Add($capTree, 0, 0)
+$capLayout.Controls.Add($capBottom, 0, 1)
+$tabCap.Controls.Add($capLayout)
+
+$tabs.TabPages.Add($tabLog)
+$tabs.TabPages.Add($tabCap)
 
 $lblMsg = New-Object System.Windows.Forms.Label
 $lblMsg.Dock = 'Fill'
@@ -1778,14 +2534,8 @@ $lblMsg.TextAlign = 'MiddleLeft'
 $lblMsg.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
 $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
 
-$bottom.Controls.Add($btnToggle)
-$bottom.Controls.Add($btnEdit)
-$bottom.Controls.Add($btnOpen)
-$bottom.Controls.Add($btnLog)
-
-$root.Controls.Add($treeView, 0, 0)
-$root.Controls.Add($bottom, 0, 1)
-$root.Controls.Add($lblMsg, 0, 2)
+$root.Controls.Add($tabs, 0, 0)
+$root.Controls.Add($lblMsg, 0, 1)
 $form.Controls.Add($root)
 
 $btnToggle.Add_Click({
@@ -1797,7 +2547,7 @@ $btnEdit.Add_Click({
         [void][System.Windows.Forms.MessageBox]::Show('请先加载配置。', '提示', 'OK', 'Information')
         return
     }
-    if ($script:Running.Count -gt 0) {
+    if ($script:Running.Count -gt 0 -or $script:RunningCap.Count -gt 0) {
         [void][System.Windows.Forms.MessageBox]::Show('请先点击「停止」再编辑配置。', '提示', 'OK', 'Information')
         return
     }
@@ -1875,6 +2625,52 @@ $btnLog.Add_Click({
     Invoke-Item -LiteralPath $script:LogDir
 })
 
+$btnCapToggle.Add_Click({
+    $ownRunning = 0
+    foreach ($sid in @($script:RunningCap.Keys)) {
+        if ([string]$script:RunningCap[$sid].Origin -eq 'cap') { $ownRunning++ }
+    }
+    if ($ownRunning -gt 0) {
+        [void](Stop-CaptureEntries 'cap')
+    } else {
+        $ids = New-Object System.Collections.Generic.List[string]
+        foreach ($node in $capTree.Nodes) {
+            if (-not $node.Checked) { continue }
+            $tag = [string]$node.Tag
+            if (-not $tag.StartsWith('cap:')) { continue }
+            $sid = $tag.Substring(4)
+            if (-not $ids.Contains($sid)) { $ids.Add($sid) }
+        }
+        if ($ids.Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show('请先勾选需要抓包的服务器。', '提示', 'OK', 'Information')
+            return
+        }
+        $pending = 0
+        foreach ($sid in $ids) {
+            if (-not $script:RunningCap.ContainsKey($sid)) { $pending++ }
+        }
+        if ($pending -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show('所选服务器已在抓包中。', '提示', 'OK', 'Information')
+            return
+        }
+        [void](Start-CaptureJob -ServerIds $ids -Origin 'cap')
+    }
+    Refresh-CapStatus
+    Refresh-Status
+})
+
+$btnOpenPcap.Add_Click({
+    try {
+        $dir = Get-LocalPcapDir
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Invoke-Item -LiteralPath $dir
+        Write-Log 'INFO' ('打开 pcap 目录：' + $dir)
+    } catch {
+        Write-Log 'ERROR' ('打开 pcap 目录失败：' + $_.Exception.ToString())
+        [void][System.Windows.Forms.MessageBox]::Show(("打开目录失败：`r`n" + $_.Exception.Message), '提示', 'OK', 'Warning')
+    }
+})
+
 [System.Windows.Forms.Application]::add_ThreadException({
     param($sender, $e)
     Write-Log 'ERROR' ('界面线程异常：' + $e.Exception.ToString())
@@ -1888,7 +2684,7 @@ $btnLog.Add_Click({
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1000
-$timer.Add_Tick({ Refresh-Status })
+$timer.Add_Tick({ Refresh-Status; Refresh-CapStatus })
 
 $form.Add_Shown({
     Invoke-LogRotate -Path $script:ConsoleLog
@@ -1898,8 +2694,10 @@ $form.Add_Shown({
 })
 
 $form.Add_FormClosing({
+    $script:Closing = $true
     $timer.Stop()
     Stop-Capture
+    [void](Stop-CaptureEntries 'cap')
 })
 
 [void]$form.ShowDialog()
