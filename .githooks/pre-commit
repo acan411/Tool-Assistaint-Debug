@@ -1,0 +1,17 @@
+#!/bin/sh
+# 阻止提交本地私有配置与抓包产物
+status=0
+
+for f in get-log/config/config.psd1 get-log/tests/config/runner.config.json; do
+    if git diff --cached --name-only --diff-filter=ACM | grep -qx "$f"; then
+        echo "[pre-commit] 禁止提交本地配置：$f" >&2
+        status=1
+    fi
+done
+
+if git diff --cached --name-only --diff-filter=ACM | grep -qE '\.pcap$'; then
+    echo "[pre-commit] 禁止提交抓包文件（*.pcap）" >&2
+    status=1
+fi
+
+exit $status

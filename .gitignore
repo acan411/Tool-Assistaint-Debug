@@ -5,6 +5,15 @@ get-log/config/config.psd1
 get-log/logs/
 *.err
 
+# 测试抓包产物
+*.pcap
+
+# 测试启动日志
+get-log/tests/logs/
+
+# 测试启动器本地配置（含账号 / 密钥路径）
+get-log/tests/config/runner.config.json
+
 # 编辑器 / 系统
 .vscode/
 Thumbs.db
