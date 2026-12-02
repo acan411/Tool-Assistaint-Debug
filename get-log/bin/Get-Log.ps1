@@ -254,28 +254,8 @@ function Build-SshArgumentLine {
     $escapedPath = $remotePath.Replace("'", "'\''")
     $remoteCmd = "exec tail -F '$escapedPath'"
 
-    $parts = New-Object System.Collections.Generic.List[string]
-    $usePassword = ([string]$Srv['auth'] -eq 'password') -and (-not [string]::IsNullOrEmpty([string]$Srv['password']))
-    if ($usePassword) {
-        $parts.Add('-o'); $parts.Add('StrictHostKeyChecking=accept-new')
-        $parts.Add('-o'); $parts.Add('NumberOfPasswordPrompts=1')
-    } else {
-        $parts.Add('-o'); $parts.Add('BatchMode=yes')
-    }
-    $parts.Add('-o'); $parts.Add('ConnectTimeout=10')
-    $parts.Add('-o'); $parts.Add('ServerAliveInterval=15')
-    $parts.Add('-o'); $parts.Add('ServerAliveCountMax=3')
-    if ($null -ne $Srv['port'] -and [string]$Srv['port'] -ne '') {
-        $parts.Add('-p'); $parts.Add([string]$Srv['port'])
-    }
-    if (-not [string]::IsNullOrEmpty([string]$Srv['identity'])) {
-        $parts.Add('-i'); $parts.Add('"' + [string]$Srv['identity'] + '"')
-    }
-    $target = [string]$Srv['host']
-    if (-not [string]::IsNullOrEmpty([string]$Srv['user'])) {
-        $target = [string]$Srv['user'] + '@' + $target
-    }
-    $parts.Add($target)
+    $parts = Build-SshOptionArgs $Srv '-p' -KeepAlive
+    $parts.Add((Get-SshTarget $Srv))
     $parts.Add('"' + $remoteCmd + '"')
     return ($parts -join ' ')
 }
@@ -380,7 +360,7 @@ function Test-Config {
     return @($problems)
 }
 
-function Fill-ServiceList {
+function Update-ServiceTree {
     $script:ItemBase = @{}
     $treeView.BeginUpdate()
     try {
@@ -433,7 +413,7 @@ function New-DefaultConfig {
     }
 }
 
-function Load-Config {
+function Import-LogConfig {
     Write-Log 'INFO' ('加载配置：' + $script:ConfigPath)
     if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
         Write-Log 'INFO' ('配置文件不存在，生成默认配置：' + $script:ConfigPath)
@@ -460,8 +440,8 @@ function Load-Config {
     }
 
     $script:Config = $cfg
-    Fill-ServiceList
-    Fill-CaptureList
+    Update-ServiceTree
+    Update-CaptureTree
     Write-Log 'INFO' ('配置加载成功：' + @($cfg['servers'].Keys).Count + ' 台服务器 / ' + @($cfg['services']).Count + ' 个服务 / ' + @($cfg['groups']).Count + ' 个分组')
     return $true
 }
@@ -542,17 +522,7 @@ function Invoke-CaptureStart {
             }
             $argLine = Build-SshArgumentLine -Svc $target.Svc -Srv $target.Srv
 
-            $usePassword = ([string]$target.Srv['auth'] -eq 'password') -and (-not [string]::IsNullOrEmpty([string]$target.Srv['password']))
-            if ($usePassword) {
-                $askpass = Join-Path $PSScriptRoot 'askpass.cmd'
-                if (Test-Path -LiteralPath $askpass) {
-                    $env:SSH_ASKPASS = $askpass
-                    $env:SSH_ASKPASS_REQUIRE = 'force'
-                }
-                $env:LOGPASS = [string]$target.Srv['password']
-            } else {
-                Remove-Item Env:LOGPASS -ErrorAction SilentlyContinue
-            }
+            [void](Set-SshAuthEnv $target.Srv)
 
             $proc = Start-CaptureProcess -SshPath $SshPath -ArgumentLine $argLine -LogFile $target.LogFile
 
@@ -586,6 +556,15 @@ function Invoke-CaptureStop {
     return $stopped
 }
 
+function Resolve-SshPath {
+    $sshExe = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if ($null -eq $sshExe) {
+        [void][System.Windows.Forms.MessageBox]::Show('未找到 ssh.exe，请先安装 OpenSSH 客户端。', '缺少依赖', 'OK', 'Warning')
+        return ''
+    }
+    return [string]$sshExe.Source
+}
+
 function Start-Capture {
     # -SshPath 仅供测试/自定义 ssh 客户端用途；留空时自动查找 ssh.exe
     param([string]$SshPath = '')
@@ -593,12 +572,8 @@ function Start-Capture {
     if ($null -eq $script:Config) { return }
 
     if ([string]::IsNullOrEmpty($SshPath)) {
-        $sshExe = Get-Command ssh.exe -ErrorAction SilentlyContinue
-        if ($null -eq $sshExe) {
-            [void][System.Windows.Forms.MessageBox]::Show('未找到 ssh.exe，请先安装 OpenSSH 客户端。', '缺少依赖', 'OK', 'Warning')
-            return
-        }
-        $SshPath = $sshExe.Source
+        $SshPath = Resolve-SshPath
+        if ([string]::IsNullOrEmpty($SshPath)) { return }
     }
 
     $keys = New-Object System.Collections.Generic.List[string]
@@ -758,7 +733,7 @@ function Get-SshTarget {
 }
 
 function Build-SshOptionArgs {
-    param($Srv, [string]$PortFlag = '-p')
+    param($Srv, [string]$PortFlag = '-p', [switch]$KeepAlive)
     $parts = New-Object System.Collections.Generic.List[string]
     $usePassword = ([string]$Srv['auth'] -eq 'password') -and (-not [string]::IsNullOrEmpty([string]$Srv['password']))
     if ($usePassword) {
@@ -768,6 +743,10 @@ function Build-SshOptionArgs {
         $parts.Add('-o'); $parts.Add('BatchMode=yes')
     }
     $parts.Add('-o'); $parts.Add('ConnectTimeout=10')
+    if ($KeepAlive) {
+        $parts.Add('-o'); $parts.Add('ServerAliveInterval=15')
+        $parts.Add('-o'); $parts.Add('ServerAliveCountMax=3')
+    }
     if ($null -ne $Srv['port'] -and [string]$Srv['port'] -ne '') {
         $parts.Add($PortFlag); $parts.Add([string]$Srv['port'])
     }
@@ -801,6 +780,21 @@ function Format-ByteSize {
     if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
     if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
     return ('{0:N0} B' -f $Bytes)
+}
+
+function Test-ProcessExited {
+    param($Proc)
+    if ($null -eq $Proc) { return $true }
+    try { return [bool]$Proc.HasExited } catch { return $true }
+}
+
+function Stop-ProcessQuiet {
+    param($Proc)
+    if ($null -eq $Proc) { return }
+    try {
+        if (-not $Proc.HasExited) { Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue }
+    } catch {
+    }
 }
 
 function New-TransferDialog {
@@ -933,12 +927,8 @@ function Start-CaptureJob {
     if ($null -eq $script:Config) { return 0 }
 
     if ([string]::IsNullOrEmpty($SshPath)) {
-        $sshExe = Get-Command ssh.exe -ErrorAction SilentlyContinue
-        if ($null -eq $sshExe) {
-            [void][System.Windows.Forms.MessageBox]::Show('未找到 ssh.exe，请先安装 OpenSSH 客户端。', '缺少依赖', 'OK', 'Warning')
-            return 0
-        }
-        $SshPath = $sshExe.Source
+        $SshPath = Resolve-SshPath
+        if ([string]::IsNullOrEmpty($SshPath)) { return 0 }
     }
 
     $cap = Get-CaptureSettings
@@ -1053,14 +1043,16 @@ function Invoke-PcapStopDownload {
 
     $total = $Targets.Count
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $leafMap = @{}
 
     try {
         # 每台各自独立推进：结束抓包 -> 取大小 -> 下载，互不等待
         foreach ($t in $Targets) {
             $leaf = ''
             if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath)) { $leaf = Split-Path -Leaf ([string]$t.Entry.LocalPath) }
+            $leafMap[[string]$t.Id] = $leaf
 
-            try { if (-not $t.Entry.Proc.HasExited) { Stop-Process -Id $t.Entry.Proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            Stop-ProcessQuiet $t.Entry.Proc
             if (-not [string]::IsNullOrEmpty([string]$t.Entry.ErrFile)) { Remove-Item -LiteralPath $t.Entry.ErrFile -Force -ErrorAction SilentlyContinue }
             if (-not [string]::IsNullOrEmpty([string]$t.Entry.StartScript)) { $tempFiles.Add([string]$t.Entry.StartScript) }
             $RunningCap.Remove($t.Id)
@@ -1110,15 +1102,13 @@ function Invoke-PcapStopDownload {
             if (& $IsCancelled) { $cancelled = $true; break }
             $done = 0
             foreach ($t in $Targets) {
-                $leaf = ''
-                if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath)) { $leaf = Split-Path -Leaf ([string]$t.Entry.LocalPath) }
+                $leaf = [string]$leafMap[[string]$t.Id]
 
                 if ($t.Stage -eq 'killstat') {
-                    $exited = $false
-                    try { $exited = $t.KillStatProc.HasExited } catch { $exited = $true }
+                    $exited = Test-ProcessExited $t.KillStatProc
                     if (-not $exited -and (Get-Date) -gt $t.Deadline) {
                         Write-Log 'WARN' ('结束抓包超时：' + $t.Entry.Name)
-                        try { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+                        Stop-ProcessQuiet $t.KillStatProc
                         $exited = $true
                     }
                     if ($exited) {
@@ -1129,8 +1119,7 @@ function Invoke-PcapStopDownload {
                         if (Start-PcapDownload $t $scpExe) { [void]$ScpProcs.Add($t.ScpProc) }
                     }
                 } elseif ($t.Stage -eq 'download') {
-                    $exited = $false
-                    try { $exited = $t.ScpProc.HasExited } catch { $exited = $true }
+                    $exited = Test-ProcessExited $t.ScpProc
                     $bytes = 0
                     try {
                         if (-not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath) -and (Test-Path -LiteralPath $t.Entry.LocalPath)) {
@@ -1181,8 +1170,8 @@ function Invoke-PcapStopDownload {
 
         if ($cancelled) {
             foreach ($t in $Targets) {
-                try { if ($null -ne $t.KillStatProc -and -not $t.KillStatProc.HasExited) { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
-                try { if ($null -ne $t.ScpProc -and -not $t.ScpProc.HasExited) { Stop-Process -Id $t.ScpProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+                Stop-ProcessQuiet $t.KillStatProc
+                Stop-ProcessQuiet $t.ScpProc
                 if ($t.Stage -eq 'download' -and -not [string]::IsNullOrEmpty([string]$t.Entry.LocalPath) -and (Test-Path -LiteralPath $t.Entry.LocalPath)) {
                     $sizeNow = 0
                     try { $sizeNow = (Get-Item -LiteralPath $t.Entry.LocalPath).Length } catch { $sizeNow = 0 }
@@ -1193,9 +1182,9 @@ function Invoke-PcapStopDownload {
         }
     } finally {
         foreach ($t in $Targets) {
-            try { if ($null -ne $t.KillStatProc -and -not $t.KillStatProc.HasExited) { Stop-Process -Id $t.KillStatProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
-            try { if ($null -ne $t.ScpProc -and -not $t.ScpProc.HasExited) { Stop-Process -Id $t.ScpProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
-            try { if ($null -ne $t.Entry.Proc -and -not $t.Entry.Proc.HasExited) { Stop-Process -Id $t.Entry.Proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            Stop-ProcessQuiet $t.KillStatProc
+            Stop-ProcessQuiet $t.ScpProc
+            Stop-ProcessQuiet $t.Entry.Proc
             if (-not [string]::IsNullOrEmpty([string]$t.Entry.ErrFile)) { Remove-Item -LiteralPath $t.Entry.ErrFile -Force -ErrorAction SilentlyContinue }
             if (-not [string]::IsNullOrEmpty([string]$t.FailReason)) { $failed.Add($t.FailReason) }
             $RunningCap.Remove($t.Id)
@@ -1237,8 +1226,7 @@ function Stop-CaptureEntries {
 
     $script:DownloadCancelled = $false
     $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
-    $names = @()
-    foreach ($t in $targets) { $names += [string]$t.Entry.Name }
+    $names = @($targets | ForEach-Object { [string]$_.Entry.Name })
     $ui = New-TransferDialog $names
     $script:StopProgressLabel = $ui.Title
     $ui.Cancel.Add_Click({
@@ -1297,7 +1285,7 @@ function Stop-CaptureEntries {
     return 0
 }
 
-function Fill-CaptureList {
+function Update-CaptureTree {
     if ($null -eq $capTree) { return }
     $script:CapBase = @{}
     $capTree.BeginUpdate()
@@ -1821,7 +1809,7 @@ function Update-EditorBindGrid {
     }
 }
 
-function Sync-BindingsFromGrid {
+function Update-BindingsFromGrid {
     $grid = $script:BindGrid
     if ($null -eq $grid) { return }
     $g = Get-CurrentEditGroup
@@ -1945,15 +1933,38 @@ function Update-CurrentGroupName {
     Update-EditorGroupList
 }
 
-function Show-ConfigEditor {
-    $copy = New-EditorCopy $script:Config
-    $script:EditServers = $copy['servers']
-    $script:EditServices = $copy['services']
-    $script:EditGroups = $copy['groups']
-    $script:EditCapture = $copy['capture']
-    $script:EditGroupIndex = 0
-    $script:EditSaved = $false
-    $script:SuppressGroupSel = $false
+# ---------------- 界面 ----------------
+
+function New-GridPanel {
+    param([string[]]$Columns, [string[]]$Rows)
+
+    $panel = New-Object System.Windows.Forms.TableLayoutPanel
+    $panel.Dock = 'Fill'
+    $panel.ColumnCount = @($Columns).Count
+    $panel.RowCount = @($Rows).Count
+    foreach ($spec in @($Columns)) {
+        $p = $spec.Split(':')
+        [void]$panel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]$p[0], [float]$p[1])))
+    }
+    foreach ($spec in @($Rows)) {
+        $p = $spec.Split(':')
+        [void]$panel.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]$p[0], [float]$p[1])))
+    }
+    return $panel
+}
+
+function New-ToolbarButton {
+    param([string]$Text, [int]$Width)
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $Text
+    $btn.Width = $Width
+    $btn.Height = 30
+    $btn.Margin = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
+    return $btn
+}
+
+function New-ConfigEditorForm {
+    param($Copy)
 
     $editor = New-Object System.Windows.Forms.Form
     $editor.Text = '编辑配置'
@@ -1962,22 +1973,8 @@ function Show-ConfigEditor {
     $editor.StartPosition = 'CenterParent'
     $editor.ShowInTaskbar = $false
 
-    $layout = New-Object System.Windows.Forms.TableLayoutPanel
-    $layout.Dock = 'Fill'
-    $layout.ColumnCount = 1
-    $layout.RowCount = 3
-    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
-    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
-
-    $top = New-Object System.Windows.Forms.TableLayoutPanel
-    $top.Dock = 'Fill'
-    $top.ColumnCount = 2
-    $top.RowCount = 1
-    [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 110)))
-    [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 32)))
+    $layout = New-GridPanel -Columns @('Percent:100') -Rows @('Absolute:46', 'Percent:100', 'Absolute:46')
+    $top = New-GridPanel -Columns @('Absolute:110', 'Percent:100') -Rows @('Absolute:32')
 
     $lblRoot = New-Object System.Windows.Forms.Label
     $lblRoot.Text = '默认日志目录'
@@ -1986,116 +1983,127 @@ function Show-ConfigEditor {
 
     $txtRoot = New-Object System.Windows.Forms.TextBox
     $txtRoot.Dock = 'Fill'
-    $txtRoot.Text = [string]$copy['localRoot']
+    $txtRoot.Text = [string]$Copy['localRoot']
     $txtRoot.Margin = New-Object System.Windows.Forms.Padding(3, 4, 60, 4)
     $top.Controls.Add($txtRoot, 1, 0)
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Dock = 'Fill'
 
-    $tabSrv = New-Object System.Windows.Forms.TabPage
-    $tabSrv.Text = '服务器'
-    $tabSvc = New-Object System.Windows.Forms.TabPage
-    $tabSvc.Text = '服务'
-    $tabGroup = New-Object System.Windows.Forms.TabPage
-    $tabGroup.Text = '分组'
-    $tabs.TabPages.Add($tabSrv)
-    $tabs.TabPages.Add($tabSvc)
-    $tabs.TabPages.Add($tabGroup)
+    $bottomBar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bottomBar.Dock = 'Fill'
+    $bottomBar.WrapContents = $false
+    $bottomBar.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 6)
+    $btnSave = New-ToolbarButton '保存' 90
+    $btnEditorCancel = New-ToolbarButton '取消' 90
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = '保存会重写 config.psd1（注释为固定模板）'
+    $lblHint.AutoSize = $true
+    $lblHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblHint.Margin = New-Object System.Windows.Forms.Padding(12, 10, 0, 0)
+    $bottomBar.Controls.Add($btnSave)
+    $bottomBar.Controls.Add($btnEditorCancel)
+    $bottomBar.Controls.Add($lblHint)
 
-    # --- 服务器页 ---
-    $srvLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $srvLayout.Dock = 'Fill'
-    $srvLayout.ColumnCount = 1
-    $srvLayout.RowCount = 2
-    [void]$srvLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$srvLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$srvLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
+    $layout.Controls.Add($top, 0, 0)
+    $layout.Controls.Add($tabs, 0, 1)
+    $layout.Controls.Add($bottomBar, 0, 2)
+    $editor.Controls.Add($layout)
 
-    $script:SrvList = New-Object System.Windows.Forms.ListView
-    $script:SrvList.Dock = 'Fill'
-    $script:SrvList.View = 'Details'
-    $script:SrvList.FullRowSelect = $true
-    $script:SrvList.GridLines = $true
-    $script:SrvList.MultiSelect = $false
-    [void]$script:SrvList.Columns.Add('名称', 140)
-    [void]$script:SrvList.Columns.Add('主机', 160)
-    [void]$script:SrvList.Columns.Add('用户', 110)
-    [void]$script:SrvList.Columns.Add('端口', 70)
-    [void]$script:SrvList.Columns.Add('认证', 70)
+    return [pscustomobject]@{
+        Form    = $editor
+        Tabs    = $tabs
+        TxtRoot = $txtRoot
+        Save    = $btnSave
+        Cancel  = $btnEditorCancel
+    }
+}
 
-    $srvBtns = New-Object System.Windows.Forms.FlowLayoutPanel
-    $srvBtns.Dock = 'Fill'
-    $srvBtns.WrapContents = $false
-    $srvBtns.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
-    $btnSrvAdd = New-ToolbarButton '新增' 90
-    $btnSrvEdit = New-ToolbarButton '编辑' 90
-    $btnSrvDel = New-ToolbarButton '删除' 90
-    $srvBtns.Controls.Add($btnSrvAdd)
-    $srvBtns.Controls.Add($btnSrvEdit)
-    $srvBtns.Controls.Add($btnSrvDel)
+function New-ServerTab {
+    $tab = New-Object System.Windows.Forms.TabPage
+    $tab.Text = '服务器'
 
-    $srvLayout.Controls.Add($script:SrvList, 0, 0)
-    $srvLayout.Controls.Add($srvBtns, 0, 1)
-    $tabSrv.Controls.Add($srvLayout)
+    $layout = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:46')
 
-    # --- 服务页 ---
-    $svcLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $svcLayout.Dock = 'Fill'
-    $svcLayout.ColumnCount = 1
-    $svcLayout.RowCount = 2
-    [void]$svcLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$svcLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$svcLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Dock = 'Fill'
+    $list.View = 'Details'
+    $list.FullRowSelect = $true
+    $list.GridLines = $true
+    $list.MultiSelect = $false
+    [void]$list.Columns.Add('名称', 140)
+    [void]$list.Columns.Add('主机', 160)
+    [void]$list.Columns.Add('用户', 110)
+    [void]$list.Columns.Add('端口', 70)
+    [void]$list.Columns.Add('认证', 70)
 
-    $script:SvcList = New-Object System.Windows.Forms.ListView
-    $script:SvcList.Dock = 'Fill'
-    $script:SvcList.View = 'Details'
-    $script:SvcList.FullRowSelect = $true
-    $script:SvcList.GridLines = $true
-    $script:SvcList.MultiSelect = $false
-    [void]$script:SvcList.Columns.Add('名称', 130)
-    [void]$script:SvcList.Columns.Add('远程日志绝对路径', 340)
+    $btns = New-Object System.Windows.Forms.FlowLayoutPanel
+    $btns.Dock = 'Fill'
+    $btns.WrapContents = $false
+    $btns.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
+    $btnAdd = New-ToolbarButton '新增' 90
+    $btnEdit = New-ToolbarButton '编辑' 90
+    $btnDel = New-ToolbarButton '删除' 90
+    $btns.Controls.Add($btnAdd)
+    $btns.Controls.Add($btnEdit)
+    $btns.Controls.Add($btnDel)
 
-    $svcBtns = New-Object System.Windows.Forms.FlowLayoutPanel
-    $svcBtns.Dock = 'Fill'
-    $svcBtns.WrapContents = $false
-    $svcBtns.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
-    $btnSvcAdd = New-ToolbarButton '新增' 90
-    $btnSvcEdit = New-ToolbarButton '编辑' 90
-    $btnSvcDel = New-ToolbarButton '删除' 90
-    $svcBtns.Controls.Add($btnSvcAdd)
-    $svcBtns.Controls.Add($btnSvcEdit)
-    $svcBtns.Controls.Add($btnSvcDel)
+    $layout.Controls.Add($list, 0, 0)
+    $layout.Controls.Add($btns, 0, 1)
+    $tab.Controls.Add($layout)
 
-    $svcLayout.Controls.Add($script:SvcList, 0, 0)
-    $svcLayout.Controls.Add($svcBtns, 0, 1)
-    $tabSvc.Controls.Add($svcLayout)
+    $script:SrvList = $list
+    return [pscustomobject]@{ Page = $tab; Add = $btnAdd; Edit = $btnEdit; Del = $btnDel }
+}
 
-    # --- 分组页 ---
-    $groupLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $groupLayout.Dock = 'Fill'
-    $groupLayout.ColumnCount = 2
-    $groupLayout.RowCount = 1
-    [void]$groupLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 230)))
-    [void]$groupLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$groupLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+function New-ServiceTab {
+    $tab = New-Object System.Windows.Forms.TabPage
+    $tab.Text = '服务'
 
-    $leftLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $leftLayout.Dock = 'Fill'
-    $leftLayout.ColumnCount = 1
-    $leftLayout.RowCount = 2
-    [void]$leftLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$leftLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
+    $layout = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:46')
 
-    $script:GroupList = New-Object System.Windows.Forms.ListView
-    $script:GroupList.Dock = 'Fill'
-    $script:GroupList.View = 'Details'
-    $script:GroupList.FullRowSelect = $true
-    $script:GroupList.GridLines = $true
-    $script:GroupList.MultiSelect = $false
-    [void]$script:GroupList.Columns.Add('分组', 190)
+    $list = New-Object System.Windows.Forms.ListView
+    $list.Dock = 'Fill'
+    $list.View = 'Details'
+    $list.FullRowSelect = $true
+    $list.GridLines = $true
+    $list.MultiSelect = $false
+    [void]$list.Columns.Add('名称', 130)
+    [void]$list.Columns.Add('远程日志绝对路径', 340)
+
+    $btns = New-Object System.Windows.Forms.FlowLayoutPanel
+    $btns.Dock = 'Fill'
+    $btns.WrapContents = $false
+    $btns.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
+    $btnAdd = New-ToolbarButton '新增' 90
+    $btnEdit = New-ToolbarButton '编辑' 90
+    $btnDel = New-ToolbarButton '删除' 90
+    $btns.Controls.Add($btnAdd)
+    $btns.Controls.Add($btnEdit)
+    $btns.Controls.Add($btnDel)
+
+    $layout.Controls.Add($list, 0, 0)
+    $layout.Controls.Add($btns, 0, 1)
+    $tab.Controls.Add($layout)
+
+    $script:SvcList = $list
+    return [pscustomobject]@{ Page = $tab; Add = $btnAdd; Edit = $btnEdit; Del = $btnDel }
+}
+
+function New-GroupTab {
+    $tab = New-Object System.Windows.Forms.TabPage
+    $tab.Text = '分组'
+
+    $layout = New-GridPanel -Columns @('Absolute:230', 'Percent:100') -Rows @('Percent:100')
+    $leftLayout = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:46')
+
+    $groupList = New-Object System.Windows.Forms.ListView
+    $groupList.Dock = 'Fill'
+    $groupList.View = 'Details'
+    $groupList.FullRowSelect = $true
+    $groupList.GridLines = $true
+    $groupList.MultiSelect = $false
+    [void]$groupList.Columns.Add('分组', 190)
 
     $groupBtns = New-Object System.Windows.Forms.FlowLayoutPanel
     $groupBtns.Dock = 'Fill'
@@ -2108,26 +2116,12 @@ function Show-ConfigEditor {
     $groupBtns.Controls.Add($btnGroupRename)
     $groupBtns.Controls.Add($btnGroupDel)
 
-    $leftLayout.Controls.Add($script:GroupList, 0, 0)
+    $leftLayout.Controls.Add($groupList, 0, 0)
     $leftLayout.Controls.Add($groupBtns, 0, 1)
 
-    $rightLayout = New-Object System.Windows.Forms.TableLayoutPanel
-    $rightLayout.Dock = 'Fill'
-    $rightLayout.ColumnCount = 1
-    $rightLayout.RowCount = 3
-    [void]$rightLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$rightLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 62)))
-    [void]$rightLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$rightLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
+    $rightLayout = New-GridPanel -Columns @('Percent:100') -Rows @('Absolute:62', 'Percent:100', 'Absolute:46')
 
-    $rootBar = New-Object System.Windows.Forms.TableLayoutPanel
-    $rootBar.Dock = 'Fill'
-    $rootBar.ColumnCount = 2
-    $rootBar.RowCount = 2
-    [void]$rootBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 90)))
-    [void]$rootBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$rootBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 32)))
-    [void]$rootBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $rootBar = New-GridPanel -Columns @('Absolute:90', 'Percent:100') -Rows @('Absolute:32', 'Percent:100')
     $rootBar.Padding = New-Object System.Windows.Forms.Padding(6, 4, 6, 0)
 
     $lblGroupRoot = New-Object System.Windows.Forms.Label
@@ -2136,9 +2130,9 @@ function Show-ConfigEditor {
     $lblGroupRoot.TextAlign = 'MiddleLeft'
     $lblGroupRoot.Margin = New-Object System.Windows.Forms.Padding(0, 6, 8, 0)
 
-    $script:GroupRootBox = New-Object System.Windows.Forms.TextBox
-    $script:GroupRootBox.Dock = 'Fill'
-    $script:GroupRootBox.Margin = New-Object System.Windows.Forms.Padding(0, 3, 8, 0)
+    $rootBox = New-Object System.Windows.Forms.TextBox
+    $rootBox.Dock = 'Fill'
+    $rootBox.Margin = New-Object System.Windows.Forms.Padding(0, 3, 8, 0)
 
     $lblGroupRootHint = New-Object System.Windows.Forms.Label
     $lblGroupRootHint.Text = '留空沿用默认日志目录，支持 {date} {time} {service} {server} 占位符'
@@ -2147,46 +2141,46 @@ function Show-ConfigEditor {
     $lblGroupRootHint.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
 
     $rootBar.Controls.Add($lblGroupRoot, 0, 0)
-    $rootBar.Controls.Add($script:GroupRootBox, 1, 0)
+    $rootBar.Controls.Add($rootBox, 1, 0)
     $rootBar.Controls.Add($lblGroupRootHint, 1, 1)
 
-    $script:BindGrid = New-Object System.Windows.Forms.DataGridView
-    $script:BindGrid.Dock = 'Fill'
-    $script:BindGrid.AllowUserToAddRows = $false
-    $script:BindGrid.AllowUserToDeleteRows = $false
-    $script:BindGrid.RowHeadersVisible = $false
-    $script:BindGrid.CellBorderStyle = 'Single'
-    $script:BindGrid.AutoSizeColumnsMode = 'Fill'
-    $script:BindGrid.SelectionMode = 'FullRowSelect'
-    $script:BindGrid.MultiSelect = $true
-    $script:BindGrid.EditMode = 'EditOnEnter'
+    $grid = New-Object System.Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'
+    $grid.AllowUserToAddRows = $false
+    $grid.AllowUserToDeleteRows = $false
+    $grid.RowHeadersVisible = $false
+    $grid.CellBorderStyle = 'Single'
+    $grid.AutoSizeColumnsMode = 'Fill'
+    $grid.SelectionMode = 'FullRowSelect'
+    $grid.MultiSelect = $true
+    $grid.EditMode = 'EditOnEnter'
 
     $colSvc = New-Object System.Windows.Forms.DataGridViewComboBoxColumn
     $colSvc.HeaderText = '服务'
     $colSvc.Name = 'svc'
     $colSvc.FillWeight = 30
     $colSvc.FlatStyle = 'Flat'
-    [void]$script:BindGrid.Columns.Add($colSvc)
+    [void]$grid.Columns.Add($colSvc)
 
     $colSrv = New-Object System.Windows.Forms.DataGridViewComboBoxColumn
     $colSrv.HeaderText = '服务器'
     $colSrv.Name = 'srv'
     $colSrv.FillWeight = 25
     $colSrv.FlatStyle = 'Flat'
-    [void]$script:BindGrid.Columns.Add($colSrv)
+    [void]$grid.Columns.Add($colSrv)
 
     $colOut = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
     $colOut.HeaderText = '输出文件名（留空用默认）'
     $colOut.Name = 'out'
     $colOut.FillWeight = 45
-    [void]$script:BindGrid.Columns.Add($colOut)
+    [void]$grid.Columns.Add($colOut)
 
-    $script:BindGrid.Add_DataError({
+    $grid.Add_DataError({
         param($sender, $e)
         $e.ThrowException = $false
     })
 
-    $script:BindGrid.Add_CellEndEdit({
+    $grid.Add_CellEndEdit({
         param($sender, $e)
         if ($e.RowIndex -lt 0) { return }
         $row = $sender.Rows[$e.RowIndex]
@@ -2217,36 +2211,30 @@ function Show-ConfigEditor {
     $bindBtns.Controls.Add($lblBindHint)
 
     $rightLayout.Controls.Add($rootBar, 0, 0)
-    $rightLayout.Controls.Add($script:BindGrid, 0, 1)
+    $rightLayout.Controls.Add($grid, 0, 1)
     $rightLayout.Controls.Add($bindBtns, 0, 2)
 
-    $groupLayout.Controls.Add($leftLayout, 0, 0)
-    $groupLayout.Controls.Add($rightLayout, 1, 0)
-    $tabGroup.Controls.Add($groupLayout)
+    $layout.Controls.Add($leftLayout, 0, 0)
+    $layout.Controls.Add($rightLayout, 1, 0)
+    $tab.Controls.Add($layout)
 
-    # --- 底部 ---
-    $bottomBar = New-Object System.Windows.Forms.FlowLayoutPanel
-    $bottomBar.Dock = 'Fill'
-    $bottomBar.WrapContents = $false
-    $bottomBar.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 6)
-    $btnSave = New-ToolbarButton '保存' 90
-    $btnEditorCancel = New-ToolbarButton '取消' 90
-    $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = '保存会重写 config.psd1（注释为固定模板）'
-    $lblHint.AutoSize = $true
-    $lblHint.ForeColor = [System.Drawing.Color]::DimGray
-    $lblHint.Margin = New-Object System.Windows.Forms.Padding(12, 10, 0, 0)
-    $bottomBar.Controls.Add($btnSave)
-    $bottomBar.Controls.Add($btnEditorCancel)
-    $bottomBar.Controls.Add($lblHint)
+    $script:GroupList = $groupList
+    $script:GroupRootBox = $rootBox
+    $script:BindGrid = $grid
+    return [pscustomobject]@{
+        Page        = $tab
+        GroupAdd    = $btnGroupAdd
+        GroupRename = $btnGroupRename
+        GroupDel    = $btnGroupDel
+        BindAdd     = $btnBindAdd
+        BindDel     = $btnBindDel
+    }
+}
 
-    $layout.Controls.Add($top, 0, 0)
-    $layout.Controls.Add($tabs, 0, 1)
-    $layout.Controls.Add($bottomBar, 0, 2)
-    $editor.Controls.Add($layout)
+function Register-ServerTabEvents {
+    param($Ui)
 
-    # --- 服务器事件 ---
-    $btnSrvAdd.Add_Click({
+    $Ui.Add.Add_Click({
         $r = Show-FieldDialog -Title '新增服务器' -Fields (New-ServerFields $null)
         if ($null -eq $r) { return }
         $entry = ConvertFrom-ServerFields $r ''
@@ -2259,7 +2247,7 @@ function Show-ConfigEditor {
         Update-EditorServerList
     })
 
-    $btnSrvEdit.Add_Click({ Update-SelectedServer })
+    $Ui.Edit.Add_Click({ Update-SelectedServer })
 
     $script:SrvList.Add_MouseDoubleClick({
         param($sender, $e)
@@ -2267,7 +2255,7 @@ function Show-ConfigEditor {
         Update-SelectedServer
     })
 
-    $btnSrvDel.Add_Click({
+    $Ui.Del.Add_Click({
         $sel = $script:SrvList.SelectedItems
         if ($sel.Count -ne 1) {
             [void][System.Windows.Forms.MessageBox]::Show('请先选中一行服务器。', '提示', 'OK', 'Information')
@@ -2285,9 +2273,12 @@ function Show-ConfigEditor {
         $script:EditServers.Remove($id)
         Update-EditorServerList
     })
+}
 
-    # --- 服务事件 ---
-    $btnSvcAdd.Add_Click({
+function Register-ServiceTabEvents {
+    param($Ui)
+
+    $Ui.Add.Add_Click({
         $newId = New-Id -Prefix 'svc' -Existing @($script:EditServices | ForEach-Object { [string]$_['id'] })
         $fields = @(
             @{ Key = 'name'; Label = '名称'; Value = '' },
@@ -2305,7 +2296,7 @@ function Show-ConfigEditor {
             return
         }
         [void]$script:EditServices.Add(@{
-            id = $newId
+            id   = $newId
             name = $name
             path = [string]$r['path']
         })
@@ -2313,7 +2304,7 @@ function Show-ConfigEditor {
         Update-EditorBindGrid
     })
 
-    $btnSvcEdit.Add_Click({ Update-SelectedService })
+    $Ui.Edit.Add_Click({ Update-SelectedService })
 
     $script:SvcList.Add_MouseDoubleClick({
         param($sender, $e)
@@ -2321,7 +2312,7 @@ function Show-ConfigEditor {
         Update-SelectedService
     })
 
-    $btnSvcDel.Add_Click({
+    $Ui.Del.Add_Click({
         $sel = $script:SvcList.SelectedItems
         if ($sel.Count -ne 1) {
             [void][System.Windows.Forms.MessageBox]::Show('请先选中一行服务。', '提示', 'OK', 'Information')
@@ -2342,9 +2333,10 @@ function Show-ConfigEditor {
         Update-EditorServiceList
         Update-EditorBindGrid
     })
+}
 
-    # --- 分组事件 ---
-    $script:SuppressGroupRoot = $false
+function Register-GroupTabEvents {
+    param($Ui)
 
     $script:GroupRootBox.Add_TextChanged({
         if ($script:SuppressGroupRoot) { return }
@@ -2360,12 +2352,12 @@ function Show-ConfigEditor {
         if ($sel[0].Index -eq $script:EditGroupIndex) { return }
         $cur = Get-CurrentEditGroup
         if ($null -ne $cur -and $null -ne $script:GroupRootBox) { $cur['root'] = [string]$script:GroupRootBox.Text }
-        Sync-BindingsFromGrid
+        Update-BindingsFromGrid
         $script:EditGroupIndex = $sel[0].Index
         Update-EditorBindGrid
     })
 
-    $btnGroupAdd.Add_Click({
+    $Ui.GroupAdd.Add_Click({
         $fields = @(
             @{ Key = 'name'; Label = '分组名称'; Value = '' }
         )
@@ -2383,11 +2375,11 @@ function Show-ConfigEditor {
             }
         }
         $newId = New-Id -Prefix 'grp' -Existing @($script:EditGroups | ForEach-Object { [string]$_['id'] })
-        Sync-BindingsFromGrid
+        Update-BindingsFromGrid
         [void]$script:EditGroups.Add(@{
-            id = $newId
-            name = $name
-            root = ''
+            id       = $newId
+            name     = $name
+            root     = ''
             bindings = (New-Object System.Collections.ArrayList)
         })
         $script:EditGroupIndex = $script:EditGroups.Count - 1
@@ -2395,7 +2387,7 @@ function Show-ConfigEditor {
         Update-EditorBindGrid
     })
 
-    $btnGroupRename.Add_Click({ Update-CurrentGroupName })
+    $Ui.GroupRename.Add_Click({ Update-CurrentGroupName })
 
     $script:GroupList.Add_MouseDoubleClick({
         param($sender, $e)
@@ -2403,7 +2395,7 @@ function Show-ConfigEditor {
         Update-CurrentGroupName
     })
 
-    $btnGroupDel.Add_Click({
+    $Ui.GroupDel.Add_Click({
         $g = Get-CurrentEditGroup
         if ($null -eq $g) {
             [void][System.Windows.Forms.MessageBox]::Show('请先选中一个分组。', '提示', 'OK', 'Information')
@@ -2415,7 +2407,7 @@ function Show-ConfigEditor {
         Update-EditorBindGrid
     })
 
-    $btnBindAdd.Add_Click({
+    $Ui.BindAdd.Add_Click({
         $g = Get-CurrentEditGroup
         if ($null -eq $g) {
             [void][System.Windows.Forms.MessageBox]::Show('请先在左侧选中一个分组。', '提示', 'OK', 'Information')
@@ -2446,7 +2438,7 @@ function Show-ConfigEditor {
         $script:BindGrid.BeginEdit($true)
     })
 
-    $btnBindDel.Add_Click({
+    $Ui.BindDel.Add_Click({
         $g = Get-CurrentEditGroup
         if ($null -eq $g) { return }
         if ($script:BindGrid.SelectedRows.Count -eq 0) {
@@ -2456,19 +2448,48 @@ function Show-ConfigEditor {
         foreach ($row in @($script:BindGrid.SelectedRows)) {
             if (-not $row.IsNewRow) { $script:BindGrid.Rows.Remove($row) }
         }
-        Sync-BindingsFromGrid
+        Update-BindingsFromGrid
     })
+}
+
+function Show-ConfigEditor {
+    $copy = New-EditorCopy $script:Config
+    $script:EditServers = $copy['servers']
+    $script:EditServices = $copy['services']
+    $script:EditGroups = $copy['groups']
+    $script:EditCapture = $copy['capture']
+    $script:EditGroupIndex = 0
+    $script:EditSaved = $false
+    $script:SuppressGroupSel = $false
+    $script:SuppressGroupRoot = $false
+
+    $ui = New-ConfigEditorForm $copy
+    $srvUi = New-ServerTab
+    $svcUi = New-ServiceTab
+    $grpUi = New-GroupTab
+    $ui.Tabs.TabPages.Add($srvUi.Page)
+    $ui.Tabs.TabPages.Add($svcUi.Page)
+    $ui.Tabs.TabPages.Add($grpUi.Page)
+
+    Register-ServerTabEvents $srvUi
+    Register-ServiceTabEvents $svcUi
+    Register-GroupTabEvents $grpUi
+
+    $editor = $ui.Form
+    $txtRoot = $ui.TxtRoot
+    $btnSave = $ui.Save
+    $btnEditorCancel = $ui.Cancel
 
     $btnSave.Add_Click({
-        Sync-BindingsFromGrid
+        Update-BindingsFromGrid
         $curGroup = Get-CurrentEditGroup
         if ($null -ne $curGroup -and $null -ne $script:GroupRootBox) { $curGroup['root'] = [string]$script:GroupRootBox.Text }
         $cfg = @{
             localRoot = $txtRoot.Text.Trim()
-            capture = $script:EditCapture
-            servers = $script:EditServers
-            services = @($script:EditServices)
-            groups = @($script:EditGroups)
+            capture   = $script:EditCapture
+            servers   = $script:EditServers
+            services  = @($script:EditServices)
+            groups    = @($script:EditGroups)
         }
         if (Save-Config $cfg) {
             $script:EditSaved = $true
@@ -2488,334 +2509,313 @@ function Show-ConfigEditor {
     return $script:EditSaved
 }
 
-# ---------------- 界面 ----------------
+function New-MainForm {
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = '日志抓取面板'
+    $form.Size = New-Object System.Drawing.Size(1040, 560)
+    $form.MinimumSize = New-Object System.Drawing.Size(800, 400)
+    $form.StartPosition = 'CenterScreen'
+    $script:form = $form
 
-function New-ToolbarButton {
-    param([string]$Text, [int]$Width)
-    $btn = New-Object System.Windows.Forms.Button
-    $btn.Text = $Text
-    $btn.Width = $Width
-    $btn.Height = 30
-    $btn.Margin = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
-    return $btn
+    $root = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:26')
+
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+    # ---------- 抓日志页 ----------
+    $tabLog = New-Object System.Windows.Forms.TabPage
+    $tabLog.Text = '抓日志'
+    $tabLog.Padding = New-Object System.Windows.Forms.Padding(4)
+
+    $logLayout = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:52')
+
+    $treeView = New-Object System.Windows.Forms.TreeView
+    $treeView.Dock = 'Fill'
+    $treeView.CheckBoxes = $true
+    $treeView.FullRowSelect = $true
+    $treeView.HideSelection = $false
+    $treeView.ShowLines = $true
+    $treeView.ShowRootLines = $true
+    $treeView.ShowNodeToolTips = $true
+    $treeView.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $script:treeView = $treeView
+
+    $script:SuppressCheck = $false
+
+    $treeView.Add_AfterCheck({
+        param($sender, $e)
+        if ($script:SuppressCheck) { return }
+
+        $tag = [string]$e.Node.Tag
+        if ($tag.StartsWith('group:')) {
+            $script:SuppressCheck = $true
+            try {
+                foreach ($child in $e.Node.Nodes) { $child.Checked = $e.Node.Checked }
+            } finally {
+                $script:SuppressCheck = $false
+            }
+            return
+        }
+
+        $parent = $e.Node.Parent
+        if ($null -ne $parent) {
+            $allChecked = $true
+            foreach ($child in $parent.Nodes) {
+                if (-not $child.Checked) { $allChecked = $false; break }
+            }
+            $script:SuppressCheck = $true
+            try {
+                $parent.Checked = $allChecked
+            } finally {
+                $script:SuppressCheck = $false
+            }
+        }
+    })
+
+    $logBottom = New-Object System.Windows.Forms.FlowLayoutPanel
+    $logBottom.Dock = 'Fill'
+    $logBottom.FlowDirection = 'LeftToRight'
+    $logBottom.WrapContents = $false
+    $logBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
+
+    $btnToggle = New-ToolbarButton '开始' 90
+    $script:btnToggle = $btnToggle
+    $chkSyncCapture = New-Object System.Windows.Forms.CheckBox
+    $chkSyncCapture.Text = '同时抓包'
+    $chkSyncCapture.AutoSize = $true
+    $chkSyncCapture.Margin = New-Object System.Windows.Forms.Padding(10, 10, 10, 4)
+    $script:chkSyncCapture = $chkSyncCapture
+    $btnEdit = New-ToolbarButton '编辑配置' 100
+    $btnOpen = New-ToolbarButton '打开日志目录' 120
+    $btnLog = New-ToolbarButton '本工具日志' 110
+
+    $logBottom.Controls.Add($btnToggle)
+    $logBottom.Controls.Add($chkSyncCapture)
+    $logBottom.Controls.Add($btnEdit)
+    $logBottom.Controls.Add($btnOpen)
+    $logBottom.Controls.Add($btnLog)
+
+    $logLayout.Controls.Add($treeView, 0, 0)
+    $logLayout.Controls.Add($logBottom, 0, 1)
+    $tabLog.Controls.Add($logLayout)
+
+    # ---------- 抓包页 ----------
+    $tabCap = New-Object System.Windows.Forms.TabPage
+    $tabCap.Text = '抓包'
+    $tabCap.Padding = New-Object System.Windows.Forms.Padding(4)
+
+    $capLayout = New-GridPanel -Columns @('Percent:100') -Rows @('Percent:100', 'Absolute:52')
+
+    $capTree = New-Object System.Windows.Forms.TreeView
+    $capTree.Dock = 'Fill'
+    $capTree.CheckBoxes = $true
+    $capTree.FullRowSelect = $true
+    $capTree.HideSelection = $false
+    $capTree.ShowLines = $false
+    $capTree.ShowRootLines = $false
+    $capTree.ShowNodeToolTips = $true
+    $capTree.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $script:capTree = $capTree
+    $script:CapBase = @{}
+
+    $capBottom = New-Object System.Windows.Forms.FlowLayoutPanel
+    $capBottom.Dock = 'Fill'
+    $capBottom.FlowDirection = 'LeftToRight'
+    $capBottom.WrapContents = $false
+    $capBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
+
+    $btnCapToggle = New-ToolbarButton '开始' 90
+    $script:btnCapToggle = $btnCapToggle
+    $btnOpenPcap = New-ToolbarButton '打开 pcap 目录' 130
+    $capBottom.Controls.Add($btnCapToggle)
+    $capBottom.Controls.Add($btnOpenPcap)
+
+    $capLayout.Controls.Add($capTree, 0, 0)
+    $capLayout.Controls.Add($capBottom, 0, 1)
+    $tabCap.Controls.Add($capLayout)
+
+    $tabs.TabPages.Add($tabLog)
+    $tabs.TabPages.Add($tabCap)
+
+    $lblMsg = New-Object System.Windows.Forms.Label
+    $lblMsg.Dock = 'Fill'
+    $lblMsg.TextAlign = 'MiddleLeft'
+    $lblMsg.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
+    $lblMsg.ForeColor = [System.Drawing.Color]::DimGray
+    $script:lblMsg = $lblMsg
+
+    $root.Controls.Add($tabs, 0, 0)
+    $root.Controls.Add($lblMsg, 0, 1)
+    $form.Controls.Add($root)
+
+    $btnToggle.Add_Click({
+        if ($script:Running.Count -gt 0) { Stop-Capture } else { Start-Capture }
+    })
+
+    $btnEdit.Add_Click({
+        if ($null -eq $script:Config) {
+            [void][System.Windows.Forms.MessageBox]::Show('请先加载配置。', '提示', 'OK', 'Information')
+            return
+        }
+        if ($script:Running.Count -gt 0 -or $script:RunningCap.Count -gt 0) {
+            [void][System.Windows.Forms.MessageBox]::Show('请先点击「停止」再编辑配置。', '提示', 'OK', 'Information')
+            return
+        }
+        if (Show-ConfigEditor) {
+            [void](Import-LogConfig)
+            Refresh-Status
+        }
+    })
+
+    $btnOpen.Add_Click({
+        if ($null -eq $script:Config) { return }
+
+        $dir = ''
+        $node = $treeView.SelectedNode
+        if ($null -ne $node) {
+            $tag = [string]$node.Tag
+            if ($tag.StartsWith('group:')) {
+                $group = Find-Group $script:Config $tag.Substring(6)
+                if ($null -ne $group) {
+                    $first = $null
+                    $svcName = ''
+                    $srvName = ''
+                    foreach ($b in @($group['bindings'])) {
+                        $svc = Find-Service $script:Config ([string]$b['service'])
+                        $srv = Find-Server $script:Config ([string]$b['server'])
+                        if ($null -eq $svc -or $null -eq $srv) { continue }
+                        $first = $b
+                        $svcName = [string]$svc['name']
+                        if ([string]::IsNullOrEmpty($svcName)) { $svcName = [string]$svc['id'] }
+                        $srvName = [string]$srv['name']
+                        if ([string]::IsNullOrEmpty($srvName)) { $srvName = [string]$b['server'] }
+                        break
+                    }
+                    if ($null -ne $first) {
+                        $dir = Resolve-GroupRoot $group $svcName $srvName
+                    } else {
+                        $raw = [string]$group['root']
+                        if ([string]::IsNullOrEmpty($raw)) { $raw = [string]$script:Config['localRoot'] }
+                        $dir = Resolve-Template $raw '' ''
+                    }
+                }
+            } else {
+                $parts = $tag.Split('|')
+                if ($parts.Count -eq 3) {
+                    $group = Find-Group $script:Config $parts[0]
+                    $svc = Find-Service $script:Config $parts[1]
+                    $srv = Find-Server $script:Config $parts[2]
+                    if ($null -ne $group -and $null -ne $svc -and $null -ne $srv) {
+                        $svcName = [string]$svc['name']
+                        if ([string]::IsNullOrEmpty($svcName)) { $svcName = [string]$svc['id'] }
+                        $srvName = [string]$srv['name']
+                        if ([string]::IsNullOrEmpty($srvName)) { $srvName = [string]$parts[2] }
+                        $dir = Resolve-GroupRoot $group $svcName $srvName
+                    }
+                }
+            }
+        }
+
+        if ([string]::IsNullOrEmpty($dir)) { $dir = Resolve-Template ([string]$script:Config['localRoot']) '' '' }
+        if ([string]::IsNullOrEmpty($dir)) { return }
+        $dir = $dir -replace '/', '\'
+
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            Invoke-Item -LiteralPath $dir
+            Write-Log 'INFO' ('打开日志目录：' + $dir)
+        } catch {
+            Write-Log 'ERROR' ('打开日志目录失败 ' + $dir + '：' + $_.Exception.ToString())
+            [void][System.Windows.Forms.MessageBox]::Show(("打开目录失败：`r`n" + $_.Exception.Message), '提示', 'OK', 'Warning')
+        }
+    })
+
+    $btnLog.Add_Click({
+        if (-not (Test-Path -LiteralPath $script:LogDir)) { New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null }
+        Invoke-Item -LiteralPath $script:LogDir
+    })
+
+    $btnCapToggle.Add_Click({
+        $ownRunning = 0
+        foreach ($sid in @($script:RunningCap.Keys)) {
+            if ([string]$script:RunningCap[$sid].Origin -eq 'cap') { $ownRunning++ }
+        }
+        if ($ownRunning -gt 0) {
+            [void](Stop-CaptureEntries 'cap')
+        } else {
+            $ids = New-Object System.Collections.Generic.List[string]
+            foreach ($node in $capTree.Nodes) {
+                if (-not $node.Checked) { continue }
+                $tag = [string]$node.Tag
+                if (-not $tag.StartsWith('cap:')) { continue }
+                $sid = $tag.Substring(4)
+                if (-not $ids.Contains($sid)) { $ids.Add($sid) }
+            }
+            if ($ids.Count -eq 0) {
+                [void][System.Windows.Forms.MessageBox]::Show('请先勾选需要抓包的服务器。', '提示', 'OK', 'Information')
+                return
+            }
+            $pending = 0
+            foreach ($sid in $ids) {
+                if (-not $script:RunningCap.ContainsKey($sid)) { $pending++ }
+            }
+            if ($pending -eq 0) {
+                [void][System.Windows.Forms.MessageBox]::Show('所选服务器已在抓包中。', '提示', 'OK', 'Information')
+                return
+            }
+            [void](Start-CaptureJob -ServerIds $ids -Origin 'cap')
+        }
+        Refresh-CapStatus
+        Refresh-Status
+    })
+
+    $btnOpenPcap.Add_Click({
+        try {
+            $dir = Get-LocalPcapDir
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            Invoke-Item -LiteralPath $dir
+            Write-Log 'INFO' ('打开 pcap 目录：' + $dir)
+        } catch {
+            Write-Log 'ERROR' ('打开 pcap 目录失败：' + $_.Exception.ToString())
+            [void][System.Windows.Forms.MessageBox]::Show(("打开目录失败：`r`n" + $_.Exception.Message), '提示', 'OK', 'Warning')
+        }
+    })
+
+    [System.Windows.Forms.Application]::add_ThreadException({
+        param($sender, $e)
+        Write-Log 'ERROR' ('界面线程异常：' + $e.Exception.ToString())
+        [void][System.Windows.Forms.MessageBox]::Show(("程序发生异常：`r`n" + $e.Exception.Message + "`r`n`r`n日志：" + $script:LogFile), '异常', 'OK', 'Error')
+    })
+
+    [System.AppDomain]::CurrentDomain.add_UnhandledException({
+        param($sender, $e)
+        Write-Log 'ERROR' ('未处理异常：' + $e.ExceptionObject.ToString())
+    })
+
+    $timer = New-Object System.Windows.Forms.Timer
+    $timer.Interval = 1000
+    $timer.Add_Tick({ Refresh-Status; Refresh-CapStatus })
+    $script:timer = $timer
+
+    $form.Add_Shown({
+        Invoke-LogRotate -Path $script:ConsoleLog
+        Write-Log 'INFO' ('日志策略：maxSizeMB=' + $script:LogOpt['maxSizeMB'] + ' maxFiles=' + $script:LogOpt['maxFiles'] + ' appLog=' + $script:LogFile)
+        if (Import-LogConfig) { Refresh-Status }
+        $timer.Start()
+    })
+
+    $form.Add_FormClosing({
+        $script:Closing = $true
+        $timer.Stop()
+        Stop-Capture
+        [void](Stop-CaptureEntries 'cap')
+    })
+
+    [void]$form.ShowDialog()
 }
 
 # 入口守卫：仅在直接执行（powershell -File / 双击启动）时构建界面；
 # 被 dot-source（如 Pester 测试）时只加载函数，不创建窗口。
 $isDotSourced = $MyInvocation.InvocationName -eq '.'
-if (-not $isDotSourced) {
-$form = New-Object System.Windows.Forms.Form
-$form.Text = '日志抓取面板'
-$form.Size = New-Object System.Drawing.Size(1040, 560)
-$form.MinimumSize = New-Object System.Drawing.Size(800, 400)
-$form.StartPosition = 'CenterScreen'
-
-$root = New-Object System.Windows.Forms.TableLayoutPanel
-$root.Dock = 'Fill'
-$root.ColumnCount = 1
-$root.RowCount = 2
-[void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
-
-$tabs = New-Object System.Windows.Forms.TabControl
-$tabs.Dock = 'Fill'
-$tabs.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-
-# ---------- 抓日志页 ----------
-$tabLog = New-Object System.Windows.Forms.TabPage
-$tabLog.Text = '抓日志'
-$tabLog.Padding = New-Object System.Windows.Forms.Padding(4)
-
-$logLayout = New-Object System.Windows.Forms.TableLayoutPanel
-$logLayout.Dock = 'Fill'
-$logLayout.ColumnCount = 1
-$logLayout.RowCount = 2
-[void]$logLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$logLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$logLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 52)))
-
-$treeView = New-Object System.Windows.Forms.TreeView
-$treeView.Dock = 'Fill'
-$treeView.CheckBoxes = $true
-$treeView.FullRowSelect = $true
-$treeView.HideSelection = $false
-$treeView.ShowLines = $true
-$treeView.ShowRootLines = $true
-$treeView.ShowNodeToolTips = $true
-$treeView.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-
-$script:SuppressCheck = $false
-$script:ItemBase = @{}
-
-$treeView.Add_AfterCheck({
-    param($sender, $e)
-    if ($script:SuppressCheck) { return }
-
-    $tag = [string]$e.Node.Tag
-    if ($tag.StartsWith('group:')) {
-        $script:SuppressCheck = $true
-        try {
-            foreach ($child in $e.Node.Nodes) { $child.Checked = $e.Node.Checked }
-        } finally {
-            $script:SuppressCheck = $false
-        }
-        return
-    }
-
-    $parent = $e.Node.Parent
-    if ($null -ne $parent) {
-        $allChecked = $true
-        foreach ($child in $parent.Nodes) {
-            if (-not $child.Checked) { $allChecked = $false; break }
-        }
-        $script:SuppressCheck = $true
-        try {
-            $parent.Checked = $allChecked
-        } finally {
-            $script:SuppressCheck = $false
-        }
-    }
-})
-
-$logBottom = New-Object System.Windows.Forms.FlowLayoutPanel
-$logBottom.Dock = 'Fill'
-$logBottom.FlowDirection = 'LeftToRight'
-$logBottom.WrapContents = $false
-$logBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
-
-$btnToggle    = New-ToolbarButton '开始' 90
-$chkSyncCapture = New-Object System.Windows.Forms.CheckBox
-$chkSyncCapture.Text = '同时抓包'
-$chkSyncCapture.AutoSize = $true
-$chkSyncCapture.Margin = New-Object System.Windows.Forms.Padding(10, 10, 10, 4)
-$btnEdit      = New-ToolbarButton '编辑配置' 100
-$btnOpen      = New-ToolbarButton '打开日志目录' 120
-$btnLog       = New-ToolbarButton '本工具日志' 110
-
-$logBottom.Controls.Add($btnToggle)
-$logBottom.Controls.Add($chkSyncCapture)
-$logBottom.Controls.Add($btnEdit)
-$logBottom.Controls.Add($btnOpen)
-$logBottom.Controls.Add($btnLog)
-
-$logLayout.Controls.Add($treeView, 0, 0)
-$logLayout.Controls.Add($logBottom, 0, 1)
-$tabLog.Controls.Add($logLayout)
-
-# ---------- 抓包页 ----------
-$tabCap = New-Object System.Windows.Forms.TabPage
-$tabCap.Text = '抓包'
-$tabCap.Padding = New-Object System.Windows.Forms.Padding(4)
-
-$capLayout = New-Object System.Windows.Forms.TableLayoutPanel
-$capLayout.Dock = 'Fill'
-$capLayout.ColumnCount = 1
-$capLayout.RowCount = 2
-[void]$capLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$capLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$capLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 52)))
-
-$capTree = New-Object System.Windows.Forms.TreeView
-$capTree.Dock = 'Fill'
-$capTree.CheckBoxes = $true
-$capTree.FullRowSelect = $true
-$capTree.HideSelection = $false
-$capTree.ShowLines = $false
-$capTree.ShowRootLines = $false
-$capTree.ShowNodeToolTips = $true
-$capTree.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-$script:CapBase = @{}
-
-$capBottom = New-Object System.Windows.Forms.FlowLayoutPanel
-$capBottom.Dock = 'Fill'
-$capBottom.FlowDirection = 'LeftToRight'
-$capBottom.WrapContents = $false
-$capBottom.Padding = New-Object System.Windows.Forms.Padding(8, 8, 8, 8)
-
-$btnCapToggle = New-ToolbarButton '开始' 90
-$btnOpenPcap  = New-ToolbarButton '打开 pcap 目录' 130
-$capBottom.Controls.Add($btnCapToggle)
-$capBottom.Controls.Add($btnOpenPcap)
-
-$capLayout.Controls.Add($capTree, 0, 0)
-$capLayout.Controls.Add($capBottom, 0, 1)
-$tabCap.Controls.Add($capLayout)
-
-$tabs.TabPages.Add($tabLog)
-$tabs.TabPages.Add($tabCap)
-
-$lblMsg = New-Object System.Windows.Forms.Label
-$lblMsg.Dock = 'Fill'
-$lblMsg.TextAlign = 'MiddleLeft'
-$lblMsg.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
-$lblMsg.ForeColor = [System.Drawing.Color]::DimGray
-
-$root.Controls.Add($tabs, 0, 0)
-$root.Controls.Add($lblMsg, 0, 1)
-$form.Controls.Add($root)
-
-$btnToggle.Add_Click({
-    if ($script:Running.Count -gt 0) { Stop-Capture } else { Start-Capture }
-})
-
-$btnEdit.Add_Click({
-    if ($null -eq $script:Config) {
-        [void][System.Windows.Forms.MessageBox]::Show('请先加载配置。', '提示', 'OK', 'Information')
-        return
-    }
-    if ($script:Running.Count -gt 0 -or $script:RunningCap.Count -gt 0) {
-        [void][System.Windows.Forms.MessageBox]::Show('请先点击「停止」再编辑配置。', '提示', 'OK', 'Information')
-        return
-    }
-    if (Show-ConfigEditor) {
-        [void](Load-Config)
-        Refresh-Status
-    }
-})
-
-$btnOpen.Add_Click({
-    if ($null -eq $script:Config) { return }
-
-    $dir = ''
-    $node = $treeView.SelectedNode
-    if ($null -ne $node) {
-        $tag = [string]$node.Tag
-        if ($tag.StartsWith('group:')) {
-            $group = Find-Group $script:Config $tag.Substring(6)
-            if ($null -ne $group) {
-                $first = $null
-                $svcName = ''
-                $srvName = ''
-                foreach ($b in @($group['bindings'])) {
-                    $svc = Find-Service $script:Config ([string]$b['service'])
-                    $srv = Find-Server $script:Config ([string]$b['server'])
-                    if ($null -eq $svc -or $null -eq $srv) { continue }
-                    $first = $b
-                    $svcName = [string]$svc['name']
-                    if ([string]::IsNullOrEmpty($svcName)) { $svcName = [string]$svc['id'] }
-                    $srvName = [string]$srv['name']
-                    if ([string]::IsNullOrEmpty($srvName)) { $srvName = [string]$b['server'] }
-                    break
-                }
-                if ($null -ne $first) {
-                    $dir = Resolve-GroupRoot $group $svcName $srvName
-                } else {
-                    $raw = [string]$group['root']
-                    if ([string]::IsNullOrEmpty($raw)) { $raw = [string]$script:Config['localRoot'] }
-                    $dir = Resolve-Template $raw '' ''
-                }
-            }
-        } else {
-            $parts = $tag.Split('|')
-            if ($parts.Count -eq 3) {
-                $group = Find-Group $script:Config $parts[0]
-                $svc = Find-Service $script:Config $parts[1]
-                $srv = Find-Server $script:Config $parts[2]
-                if ($null -ne $group -and $null -ne $svc -and $null -ne $srv) {
-                    $svcName = [string]$svc['name']
-                    if ([string]::IsNullOrEmpty($svcName)) { $svcName = [string]$svc['id'] }
-                    $srvName = [string]$srv['name']
-                    if ([string]::IsNullOrEmpty($srvName)) { $srvName = [string]$parts[2] }
-                    $dir = Resolve-GroupRoot $group $svcName $srvName
-                }
-            }
-        }
-    }
-
-    if ([string]::IsNullOrEmpty($dir)) { $dir = Resolve-Template ([string]$script:Config['localRoot']) '' '' }
-    if ([string]::IsNullOrEmpty($dir)) { return }
-    $dir = $dir -replace '/', '\'
-
-    try {
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        Invoke-Item -LiteralPath $dir
-        Write-Log 'INFO' ('打开日志目录：' + $dir)
-    } catch {
-        Write-Log 'ERROR' ('打开日志目录失败 ' + $dir + '：' + $_.Exception.ToString())
-        [void][System.Windows.Forms.MessageBox]::Show(("打开目录失败：`r`n" + $_.Exception.Message), '提示', 'OK', 'Warning')
-    }
-})
-
-$btnLog.Add_Click({
-    if (-not (Test-Path -LiteralPath $script:LogDir)) { New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null }
-    Invoke-Item -LiteralPath $script:LogDir
-})
-
-$btnCapToggle.Add_Click({
-    $ownRunning = 0
-    foreach ($sid in @($script:RunningCap.Keys)) {
-        if ([string]$script:RunningCap[$sid].Origin -eq 'cap') { $ownRunning++ }
-    }
-    if ($ownRunning -gt 0) {
-        [void](Stop-CaptureEntries 'cap')
-    } else {
-        $ids = New-Object System.Collections.Generic.List[string]
-        foreach ($node in $capTree.Nodes) {
-            if (-not $node.Checked) { continue }
-            $tag = [string]$node.Tag
-            if (-not $tag.StartsWith('cap:')) { continue }
-            $sid = $tag.Substring(4)
-            if (-not $ids.Contains($sid)) { $ids.Add($sid) }
-        }
-        if ($ids.Count -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show('请先勾选需要抓包的服务器。', '提示', 'OK', 'Information')
-            return
-        }
-        $pending = 0
-        foreach ($sid in $ids) {
-            if (-not $script:RunningCap.ContainsKey($sid)) { $pending++ }
-        }
-        if ($pending -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show('所选服务器已在抓包中。', '提示', 'OK', 'Information')
-            return
-        }
-        [void](Start-CaptureJob -ServerIds $ids -Origin 'cap')
-    }
-    Refresh-CapStatus
-    Refresh-Status
-})
-
-$btnOpenPcap.Add_Click({
-    try {
-        $dir = Get-LocalPcapDir
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        Invoke-Item -LiteralPath $dir
-        Write-Log 'INFO' ('打开 pcap 目录：' + $dir)
-    } catch {
-        Write-Log 'ERROR' ('打开 pcap 目录失败：' + $_.Exception.ToString())
-        [void][System.Windows.Forms.MessageBox]::Show(("打开目录失败：`r`n" + $_.Exception.Message), '提示', 'OK', 'Warning')
-    }
-})
-
-[System.Windows.Forms.Application]::add_ThreadException({
-    param($sender, $e)
-    Write-Log 'ERROR' ('界面线程异常：' + $e.Exception.ToString())
-    [void][System.Windows.Forms.MessageBox]::Show(("程序发生异常：`r`n" + $e.Exception.Message + "`r`n`r`n日志：" + $script:LogFile), '异常', 'OK', 'Error')
-})
-
-[System.AppDomain]::CurrentDomain.add_UnhandledException({
-    param($sender, $e)
-    Write-Log 'ERROR' ('未处理异常：' + $e.ExceptionObject.ToString())
-})
-
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 1000
-$timer.Add_Tick({ Refresh-Status; Refresh-CapStatus })
-
-$form.Add_Shown({
-    Invoke-LogRotate -Path $script:ConsoleLog
-    Write-Log 'INFO' ('日志策略：maxSizeMB=' + $script:LogOpt['maxSizeMB'] + ' maxFiles=' + $script:LogOpt['maxFiles'] + ' appLog=' + $script:LogFile)
-    if (Load-Config) { Refresh-Status }
-    $timer.Start()
-})
-
-$form.Add_FormClosing({
-    $script:Closing = $true
-    $timer.Stop()
-    Stop-Capture
-    [void](Stop-CaptureEntries 'cap')
-})
-
-[void]$form.ShowDialog()
-}
+if (-not $isDotSourced) { New-MainForm }
