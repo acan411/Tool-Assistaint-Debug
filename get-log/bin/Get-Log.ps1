@@ -705,7 +705,8 @@ function Get-RemotePidPath {
 function New-RemoteScriptFile {
     param([string]$Text)
     $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('getlog_' + [guid]::NewGuid().ToString('N') + '.sh'))
-    [IO.File]::WriteAllText($path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    $unixText = $Text.Replace("`r`n", "`n")
+    [IO.File]::WriteAllText($path, $unixText, (New-Object System.Text.UTF8Encoding($false)))
     return $path
 }
 
@@ -805,7 +806,7 @@ function New-TransferDialog {
     if ($panelH -lt $rowH) { $panelH = $rowH }
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = '正在下载抓包文件'
+    $dlg.Text = '获取抓包文件'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
     $dlg.MinimizeBox = $false
@@ -1225,11 +1226,16 @@ function Stop-CaptureEntries {
     if ($targets.Count -eq 0) { return 0 }
 
     $script:DownloadCancelled = $false
+    $script:TransferWaiting = $false
+    $script:TransferFinished = $false
     $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
     $names = @($targets | ForEach-Object { [string]$_.Entry.Name })
     $ui = New-TransferDialog $names
+    for ($i = 0; $i -lt $targets.Count; $i++) { $targets[$i].Row = $ui.Rows[$i] }
     $script:StopProgressLabel = $ui.Title
     $ui.Cancel.Add_Click({
+        if ($script:TransferWaiting) { $script:TransferWaiting = $false; return }
+        if ($script:TransferFinished) { return }
         $script:DownloadCancelled = $true
         foreach ($p in @($script:CurrentScpProcs)) {
             if ($null -ne $p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
@@ -1259,7 +1265,23 @@ function Stop-CaptureEntries {
             -RunningCap $script:RunningCap -ScpProcs $script:CurrentScpProcs `
             -IsCancelled { $script:DownloadCancelled } `
             -OnTick { param($d, $n) $ui.Title.Text = '正在下载抓包文件（' + $d + '/' + $n + ' 已完成）'; [System.Windows.Forms.Application]::DoEvents() }
+        if ($null -ne $res -and -not $res.Cancelled -and -not $script:Closing) {
+            $script:TransferFinished = $true
+            $ui.Title.Text = $(if ($res.Failed.Count -gt 0) { '下载结束（有失败项）' } else { '抓包文件下载完成' })
+            $ui.Cancel.Text = '确定'
+            $ui.Cancel.Enabled = $true
+            $ui.Form.Activate()
+            $script:TransferWaiting = $true
+            while ($script:TransferWaiting) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 40
+                if ($script:Closing) { break }
+            }
+            $script:TransferWaiting = $false
+        }
     } finally {
+        $script:TransferWaiting = $false
+        $script:TransferFinished = $false
         $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
         $script:StopProgressLabel = $null
         try { $ui.Form.Close() } catch { }
