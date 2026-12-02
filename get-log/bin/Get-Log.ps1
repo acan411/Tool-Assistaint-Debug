@@ -442,8 +442,86 @@ function Import-LogConfig {
     $script:Config = $cfg
     Update-ServiceTree
     Update-CaptureTree
+    Restore-UiState
     Write-Log 'INFO' ('配置加载成功：' + @($cfg['servers'].Keys).Count + ' 台服务器 / ' + @($cfg['services']).Count + ' 个服务 / ' + @($cfg['groups']).Count + ' 个分组')
     return $true
+}
+
+function Get-UiStatePath {
+    $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GetLog'
+    return (Join-Path $dir 'ui-state.json')
+}
+
+function Save-UiState {
+    try {
+        $bindings = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $script:treeView) {
+            foreach ($g in $script:treeView.Nodes) {
+                foreach ($n in $g.Nodes) {
+                    if ($n.Checked) { $bindings.Add([string]$n.Tag) }
+                }
+            }
+        }
+        $caps = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $script:capTree) {
+            foreach ($n in $script:capTree.Nodes) {
+                $tag = [string]$n.Tag
+                if ($n.Checked -and $tag.StartsWith('cap:')) { $caps.Add($tag.Substring(4)) }
+            }
+        }
+        $state = [ordered]@{
+            CheckedBindings   = @($bindings)
+            CheckedCapServers = @($caps)
+            SyncCapture       = [bool]($null -ne $script:chkSyncCapture -and $script:chkSyncCapture.Checked)
+        }
+        $path = Get-UiStatePath
+        $dir = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding UTF8
+    } catch {
+        Write-Log 'WARN' ('保存界面状态失败：' + $_.Exception.Message)
+    }
+}
+
+function Restore-UiState {
+    $path = Get-UiStatePath
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        $s = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $want = @{}
+        foreach ($k in @($s.CheckedBindings)) {
+            if (-not [string]::IsNullOrEmpty([string]$k)) { $want[[string]$k] = $true }
+        }
+        $script:SuppressCheck = $true
+        try {
+            if ($null -ne $script:treeView) {
+                foreach ($g in $script:treeView.Nodes) {
+                    $allChecked = $true
+                    foreach ($n in $g.Nodes) {
+                        $n.Checked = $want.ContainsKey([string]$n.Tag)
+                        if (-not $n.Checked) { $allChecked = $false }
+                    }
+                    if ($g.Nodes.Count -gt 0) { $g.Checked = $allChecked }
+                }
+            }
+            $wantCap = @{}
+            foreach ($k in @($s.CheckedCapServers)) {
+                if (-not [string]::IsNullOrEmpty([string]$k)) { $wantCap[[string]$k] = $true }
+            }
+            if ($null -ne $script:capTree) {
+                foreach ($n in $script:capTree.Nodes) {
+                    $tag = [string]$n.Tag
+                    if (-not $tag.StartsWith('cap:')) { continue }
+                    $n.Checked = $wantCap.ContainsKey($tag.Substring(4))
+                }
+            }
+            if ($null -ne $script:chkSyncCapture) { $script:chkSyncCapture.Checked = [bool]$s.SyncCapture }
+        } finally {
+            $script:SuppressCheck = $false
+        }
+    } catch {
+        Write-Log 'WARN' ('恢复界面状态失败：' + $_.Exception.Message)
+    }
 }
 
 function Get-CaptureTargets {
@@ -2829,6 +2907,7 @@ function New-MainForm {
 
     $form.Add_FormClosing({
         $script:Closing = $true
+        Save-UiState
         $timer.Stop()
         Stop-Capture
         [void](Stop-CaptureEntries 'cap')
