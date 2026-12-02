@@ -42,9 +42,11 @@ function Save-RunnerConfig {
         Host        = [string]$txtHost.Text
         Port        = [string]$txtPort.Text
         User        = [string]$txtUser.Text
+        Password    = [string]$txtPassword.Text
         RemoteLog   = [string]$txtRemoteLog.Text
     }
-    try { $cfg | ConvertTo-Json | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8 } catch { }
+    try { $cfg | ConvertTo-Json | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8 } catch { return $false }
+    return $true
 }
 
 function Load-RunnerConfig {
@@ -60,6 +62,7 @@ function Load-RunnerConfig {
         if (-not [string]::IsNullOrEmpty([string]$c.Host)) { $txtHost.Text = [string]$c.Host }
         if (-not [string]::IsNullOrEmpty([string]$c.Port)) { $txtPort.Text = [string]$c.Port }
         $txtUser.Text = [string]$c.User
+        $txtPassword.Text = [string]$c.Password
         $txtRemoteLog.Text = [string]$c.RemoteLog
     } catch { }
 }
@@ -154,6 +157,12 @@ $btnTestConn.Text = '测试连接'
 $btnTestConn.Location = New-Object System.Drawing.Point(134, 190)
 $btnTestConn.Size = New-Object System.Drawing.Size(110, 28)
 $gbSlow.Controls.Add($btnTestConn)
+
+$btnSaveConfig = New-Object System.Windows.Forms.Button
+$btnSaveConfig.Text = '保存配置'
+$btnSaveConfig.Location = New-Object System.Drawing.Point(252, 190)
+$btnSaveConfig.Size = New-Object System.Drawing.Size(110, 28)
+$gbSlow.Controls.Add($btnSaveConfig)
 
 $gbRun = New-Object System.Windows.Forms.GroupBox
 $gbRun.Text = '运行'
@@ -251,6 +260,14 @@ $btnCheckWsl.Add_Click({
     Show-Msg ($lines -join "`r`n") 'WSL 检测' $false
 })
 
+$btnSaveConfig.Add_Click({
+    if (Save-RunnerConfig) {
+        Show-Msg '配置已保存。' '保存配置' $false
+    } else {
+        Show-Msg ('配置保存失败：' + $script:ConfigPath) '保存配置' $true
+    }
+})
+
 $btnTestConn.Add_Click({
     if ([string]::IsNullOrWhiteSpace($txtUser.Text) -or [string]::IsNullOrWhiteSpace($txtPassword.Text)) {
         Show-Msg '请先填写用户名和密码。' '测试连接' $true
@@ -322,8 +339,6 @@ $btnStart.Add_Click({
         Remove-Item Env:GETLOG_SSH_REMOTE_LOG -ErrorAction SilentlyContinue
     }
 
-    Save-RunnerConfig
-
     $script:LogFile = Join-Path $env:TEMP ('getlog_run_' + [guid]::NewGuid().ToString('N') + '.log')
     $script:ResultFile = [IO.Path]::ChangeExtension($script:LogFile, '.json')
     $cfgFile = [IO.Path]::ChangeExtension($script:LogFile, '.cfg.json')
@@ -388,7 +403,6 @@ $timer.Add_Tick({
 })
 
 $form.Add_FormClosing({
-    Save-RunnerConfig
     $timer.Stop()
     if ($null -ne $script:Proc -and -not $script:Proc.HasExited) {
         try { Stop-Process -Id $script:Proc.Id -Force -ErrorAction SilentlyContinue } catch { }
