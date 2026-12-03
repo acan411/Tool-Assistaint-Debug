@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+﻿﻿#requires -Version 5.1
 <#
   日志抓取面板
   配置模型：servers（服务器）+ services（服务定义）+ groups（分组，组内为 服务×服务器 组合）
@@ -1315,7 +1315,7 @@ function Stop-CaptureEntries {
         if ($script:TransferWaiting) { $script:TransferWaiting = $false; return }
         if ($script:TransferFinished) { return }
         $script:DownloadCancelled = $true
-        foreach ($p in @($script:CurrentScpProcs)) {
+        foreach ($p in $script:CurrentScpProcs) {
             if ($null -ne $p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
         }
         if ($null -ne $script:StopProgressLabel) { $script:StopProgressLabel.Text = '正在取消…' }

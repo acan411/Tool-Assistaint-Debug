@@ -1,4 +1,4 @@
-﻿# Get-Log.ps1 单元测试（Pester 5/6 语法）
+﻿﻿# Get-Log.ps1 单元测试（Pester 5/6 语法）
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\..\bin\Get-Log.ps1')
 
