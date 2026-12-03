@@ -689,45 +689,55 @@ function Stop-Capture {
 function Refresh-Status {
     $running = 0
     $total = 0
-    $treeView.BeginUpdate()
-    try {
-        foreach ($groupNode in $treeView.Nodes) {
-            foreach ($item in $groupNode.Nodes) {
-                $total++
-                $key = [string]$item.Tag
-                $base = [string]$script:ItemBase[$key]
-                $state = '未启动'
-                $color = [System.Drawing.Color]::DimGray
-                if ($script:Running.ContainsKey($key)) {
-                    $entry = $script:Running[$key]
-                    if ($entry.Proc.HasExited) {
-                        $state = '已断开 (code ' + $entry.Proc.ExitCode + ')'
-                        $color = [System.Drawing.Color]::Firebrick
-                        Write-Log 'WARN' ('抓取进程退出 ' + $key + ' code=' + $entry.Proc.ExitCode)
-                        $script:Running.Remove($key)
-                    } else {
-                        $state = '抓取中'
-                        $color = [System.Drawing.Color]::ForestGreen
-                        $running++
-                    }
+    $pending = New-Object System.Collections.ArrayList
+    foreach ($groupNode in $treeView.Nodes) {
+        foreach ($item in $groupNode.Nodes) {
+            $total++
+            $key = [string]$item.Tag
+            $base = [string]$script:ItemBase[$key]
+            $state = '未启动'
+            $color = [System.Drawing.Color]::DimGray
+            if ($script:Running.ContainsKey($key)) {
+                $entry = $script:Running[$key]
+                if ($entry.Proc.HasExited) {
+                    $state = '已断开 (code ' + $entry.Proc.ExitCode + ')'
+                    $color = [System.Drawing.Color]::Firebrick
+                    Write-Log 'WARN' ('抓取进程退出 ' + $key + ' code=' + $entry.Proc.ExitCode)
+                    $script:Running.Remove($key)
+                } else {
+                    $state = '抓取中'
+                    $color = [System.Drawing.Color]::ForestGreen
+                    $running++
                 }
-                $text = $base + '  [' + $state + ']'
-                if ($item.Text -cne $text) { $item.Text = $text }
-                if ($item.ForeColor -ne $color) { $item.ForeColor = $color }
+            }
+            $text = $base + '  [' + $state + ']'
+            if ($item.Text -cne $text -or $item.ForeColor -ne $color) {
+                [void]$pending.Add(@($item, $text, $color))
             }
         }
-    } finally {
-        $treeView.EndUpdate()
+    }
+    # 仅在节点确有变化时重绘，避免定时器每秒整树刷新造成闪烁
+    if ($pending.Count -gt 0) {
+        $treeView.BeginUpdate()
+        try {
+            foreach ($u in $pending) {
+                $u[0].Text = $u[1]
+                $u[0].ForeColor = $u[2]
+            }
+        } finally {
+            $treeView.EndUpdate()
+        }
     }
     $toggleText = if ($running -gt 0) { '停止' } else { '开始' }
     if ($btnToggle.Text -ne $toggleText) { $btnToggle.Text = $toggleText }
     $capRunning = $script:RunningCap.Count
     $capTotal = $script:CapBase.Count
-    if ($total -eq 0 -and $capTotal -eq 0) {
-        $lblMsg.Text = '暂无抓取组合与服务器，点击「编辑配置」添加'
-        return
+    $msg = if ($total -eq 0 -and $capTotal -eq 0) {
+        '暂无抓取组合与服务器，点击「编辑配置」添加'
+    } else {
+        '配置：' + $script:ConfigPath + '    日志：' + $running + ' / ' + $total + '    抓包：' + $capRunning + ' / ' + $capTotal
     }
-    $lblMsg.Text = '配置：' + $script:ConfigPath + '    日志：' + $running + ' / ' + $total + '    抓包：' + $capRunning + ' / ' + $capTotal
+    if ($lblMsg.Text -cne $msg) { $lblMsg.Text = $msg }
 }
 
 # ---------------- 抓包 ----------------
@@ -1411,34 +1421,43 @@ function Update-CaptureTree {
 
 function Refresh-CapStatus {
     if ($null -eq $capTree) { return }
-    $capTree.BeginUpdate()
-    try {
-        foreach ($node in $capTree.Nodes) {
-            $tag = [string]$node.Tag
-            if (-not $tag.StartsWith('cap:')) { continue }
-            $sid = $tag.Substring(4)
-            $base = [string]$script:CapBase[$sid]
-            $state = '未启动'
-            $color = [System.Drawing.Color]::DimGray
-            if ($script:RunningCap.ContainsKey($sid)) {
-                $entry = $script:RunningCap[$sid]
-                if ($entry.Proc.HasExited) {
-                    $state = '已断开 (code ' + $entry.Proc.ExitCode + ')'
-                    $color = [System.Drawing.Color]::Firebrick
-                    Write-Log 'WARN' ('抓包进程退出 ' + $sid + ' code=' + $entry.Proc.ExitCode + ' ' + (Get-ErrSummary ([string]$entry.ErrFile)))
-                    if (-not [string]::IsNullOrEmpty([string]$entry.ErrFile)) { Remove-Item -LiteralPath $entry.ErrFile -Force -ErrorAction SilentlyContinue }
-                    $script:RunningCap.Remove($sid)
-                } else {
-                    $state = '抓包中'
-                    $color = [System.Drawing.Color]::ForestGreen
-                }
+    $pending = New-Object System.Collections.ArrayList
+    foreach ($node in $capTree.Nodes) {
+        $tag = [string]$node.Tag
+        if (-not $tag.StartsWith('cap:')) { continue }
+        $sid = $tag.Substring(4)
+        $base = [string]$script:CapBase[$sid]
+        $state = '未启动'
+        $color = [System.Drawing.Color]::DimGray
+        if ($script:RunningCap.ContainsKey($sid)) {
+            $entry = $script:RunningCap[$sid]
+            if ($entry.Proc.HasExited) {
+                $state = '已断开 (code ' + $entry.Proc.ExitCode + ')'
+                $color = [System.Drawing.Color]::Firebrick
+                Write-Log 'WARN' ('抓包进程退出 ' + $sid + ' code=' + $entry.Proc.ExitCode + ' ' + (Get-ErrSummary ([string]$entry.ErrFile)))
+                if (-not [string]::IsNullOrEmpty([string]$entry.ErrFile)) { Remove-Item -LiteralPath $entry.ErrFile -Force -ErrorAction SilentlyContinue }
+                $script:RunningCap.Remove($sid)
+            } else {
+                $state = '抓包中'
+                $color = [System.Drawing.Color]::ForestGreen
             }
-            $text = $base + '  [' + $state + ']'
-            if ($node.Text -cne $text) { $node.Text = $text }
-            if ($node.ForeColor -ne $color) { $node.ForeColor = $color }
         }
-    } finally {
-        $capTree.EndUpdate()
+        $text = $base + '  [' + $state + ']'
+        if ($node.Text -cne $text -or $node.ForeColor -ne $color) {
+            [void]$pending.Add(@($node, $text, $color))
+        }
+    }
+    # 仅在节点确有变化时重绘，避免定时器每秒整树刷新造成闪烁
+    if ($pending.Count -gt 0) {
+        $capTree.BeginUpdate()
+        try {
+            foreach ($u in $pending) {
+                $u[0].Text = $u[1]
+                $u[0].ForeColor = $u[2]
+            }
+        } finally {
+            $capTree.EndUpdate()
+        }
     }
 
     $ownRunning = 0
@@ -2895,7 +2914,10 @@ function New-MainForm {
 
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 1000
-    $timer.Add_Tick({ Refresh-Status; Refresh-CapStatus })
+    $timer.Add_Tick({
+        # 空闲时没有进程状态可变，跳过刷新以免无意义重绘
+        if ($script:Running.Count -gt 0 -or $script:RunningCap.Count -gt 0) { Refresh-Status; Refresh-CapStatus }
+    })
     $script:timer = $timer
 
     $form.Add_Shown({
