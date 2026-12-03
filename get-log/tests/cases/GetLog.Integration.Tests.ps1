@@ -1,4 +1,4 @@
-﻿﻿# 全链路集成测试：Invoke-CaptureStart -> 假 ssh -> Invoke-CaptureStop
+﻿# 全链路集成测试：Invoke-CaptureStart -> 假 ssh -> Invoke-CaptureStop
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\..\bin\Get-Log.ps1')
 

@@ -1,4 +1,4 @@
-﻿﻿#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   自动化测试启动器（WinForms）
   双击 run-tests.bat 打开；勾选要运行的项目，可选真实 SSH 慢测试（WSL 或自定义服务器）。

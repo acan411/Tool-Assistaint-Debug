@@ -1,4 +1,4 @@
-﻿﻿#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
   日志抓取面板
   配置模型：servers（服务器）+ services（服务定义）+ groups（分组，组内为 服务×服务器 组合）

@@ -14,12 +14,10 @@
 ```
 get-log/
 ├─ start.vbs                          双击启动（无控制台窗口，推荐）
-├─ start.bat                          启动（保留控制台，排查启动问题用）
-├─ test.vbs                           双击打开自动化测试界面（无控制台窗口）
 ├─ README.md                          说明文档
 ├─ bin/
 │  ├─ Get-Log.ps1                     主程序
-│  ├─ Launch.vbs                      由 start.bat 调起的无窗口启动器
+│  ├─ start.bat                       启动兜底入口（禁用 WSH 时用，带控制台）
 │  ├─ askpass.cmd                     密码登录时给 ssh 提供密码（SSH_ASKPASS）
 │  └─ askpass.ps1
 ├─ config/
@@ -30,10 +28,11 @@ get-log/
 │  ├─ app.log                         操作与报错日志
 │  └─ console.log                     stderr 输出
 └─ tests/
+   ├─ test.vbs                        双击打开自动化测试界面（无控制台窗口）
    ├─ bin/
    │  ├─ Run-Tests.ps1                图形化测试启动器
    │  ├─ Invoke-TestRun.ps1           启动器子进程（执行 Pester）
-   │  ├─ run-tests.bat                双击打开启动器
+   │  ├─ run-tests.bat                测试兜底入口（禁用 WSH 时用，带控制台）
    │  └─ Install-TestDependencies.ps1 按清单校验并安装依赖
    ├─ config/
    │  ├─ dependencies.psd1            测试依赖清单（Pester 等）
@@ -184,7 +183,7 @@ Invoke-Pester -Path .\get-log\tests
 
 ### 图形化测试启动器
 
-双击 `test.vbs`（与 `start.vbs` 同级）或 `tests\bin\run-tests.bat`，也可执行：
+双击 `tests\test.vbs` 或 `tests\bin\run-tests.bat`，也可执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\get-log\tests\bin\Run-Tests.ps1
@@ -248,7 +247,7 @@ Invoke-Pester -Path .\get-log\tests\cases\GetLog.Tests.ps1
 
 ## 常见问题
 
-- **无法执行 .vbs**：部分环境禁用 Windows Script Host，改用 `start.bat`（会短暂出现控制台窗口）。
+- **无法执行 .vbs**：部分环境禁用 Windows Script Host，改用 bat 兜底入口（会保留控制台窗口，报错可直接看到）：启动面板用 `bin\start.bat`，自动化测试用 `tests\bin\run-tests.bat`。
 - **提示未找到 ssh.exe**：安装 OpenSSH 客户端后重试。
 - **首次连接密码登录失败**：程序使用 `StrictHostKeyChecking=accept-new` 自动接受新主机指纹；若服务器改过指纹，需要手动清理 `known_hosts`。
 - **配置报错**：`logs/app.log` 会记录校验未通过的明细。
