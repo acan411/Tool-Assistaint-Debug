@@ -677,6 +677,7 @@ function Start-Capture {
         [void](Start-CaptureJob -ServerIds $result.SyncServers -Origin 'log')
     }
     Refresh-Status
+    Refresh-CapStatus
 }
 
 function Stop-Capture {
@@ -684,6 +685,7 @@ function Stop-Capture {
     [void](Stop-CaptureEntries 'log')
     if ($stopped -gt 0) { Write-Log 'INFO' ('已停止 ' + $stopped + ' 个抓取进程') }
     Refresh-Status
+    Refresh-CapStatus
 }
 
 function Refresh-Status {
@@ -1314,22 +1316,32 @@ function Stop-CaptureEntries {
     if ($targets.Count -eq 0) { return 0 }
 
     $script:DownloadCancelled = $false
-    $script:TransferWaiting = $false
     $script:TransferFinished = $false
+    $script:TransferForm = $null
     $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
     $names = @($targets | ForEach-Object { [string]$_.Entry.Name })
     $ui = New-TransferDialog $names
     for ($i = 0; $i -lt $targets.Count; $i++) { $targets[$i].Row = $ui.Rows[$i] }
+    $script:TransferForm = $ui.Form
     $script:StopProgressLabel = $ui.Title
     $ui.Cancel.Add_Click({
-        if ($script:TransferWaiting) { $script:TransferWaiting = $false; return }
-        if ($script:TransferFinished) { return }
-        $script:DownloadCancelled = $true
-        foreach ($p in $script:CurrentScpProcs) {
-            if ($null -ne $p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        try {
+            if ($script:TransferFinished) {
+                if ($null -ne $script:TransferForm) { $script:TransferForm.Close() }
+                return
+            }
+            $script:DownloadCancelled = $true
+            foreach ($p in $script:CurrentScpProcs.ToArray()) {
+                if ($null -ne $p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            }
+            if ($null -ne $script:StopProgressLabel) { $script:StopProgressLabel.Text = '正在取消…' }
+            [System.Windows.Forms.Application]::DoEvents()
+        } catch {
+            Write-Log 'ERROR' ('抓包弹窗回调异常：' + $_.Exception.ToString())
+            if ($null -ne $script:TransferForm) {
+                try { $script:TransferForm.Close() } catch { }
+            }
         }
-        if ($null -ne $script:StopProgressLabel) { $script:StopProgressLabel.Text = '正在取消…' }
-        [System.Windows.Forms.Application]::DoEvents()
     })
 
     $wasEnabled = $form.Enabled
@@ -1358,22 +1370,19 @@ function Stop-CaptureEntries {
             $ui.Title.Text = $(if ($res.Failed.Count -gt 0) { '下载结束（有失败项）' } else { '抓包文件下载完成' })
             $ui.Cancel.Text = '确定'
             $ui.Cancel.Enabled = $true
-            $ui.Form.Activate()
-            $script:TransferWaiting = $true
-            while ($script:TransferWaiting) {
-                [System.Windows.Forms.Application]::DoEvents()
-                Start-Sleep -Milliseconds 40
-                if ($script:Closing) { break }
-            }
-            $script:TransferWaiting = $false
+            Write-Log 'INFO' ('pcap 处理完成，等待确认：成功 ' + $res.Stopped + '，失败 ' + $res.Failed.Count)
+            # 交给模态消息循环等待点击「确定」，由按钮 Click 直接关闭，避免自旋 DoEvents 导致点击失效
+            $ui.Form.Hide()
+            [void]$ui.Form.ShowDialog($form)
+            Write-Log 'INFO' '抓包结果已确认，关闭弹窗'
         }
     } finally {
-        $script:TransferWaiting = $false
         $script:TransferFinished = $false
         $script:CurrentScpProcs = New-Object System.Collections.Generic.List[object]
         $script:StopProgressLabel = $null
         try { $ui.Form.Close() } catch { }
         try { $ui.Form.Dispose() } catch { }
+        $script:TransferForm = $null
         $form.Enabled = $wasEnabled
         if ($wasTimerEnabled -and -not $script:Closing) { $timer.Start() }
         if (-not $script:Closing) {
@@ -2757,6 +2766,20 @@ function New-MainForm {
     $tabs.TabPages.Add($tabLog)
     $tabs.TabPages.Add($tabCap)
 
+    # 抓取运行中禁止切到另一页：日志在跑不许进抓包页，抓包在跑不许进抓日志页
+    $tabs.Add_Selecting({
+        param($sender, $e)
+        if ($null -eq $e) { return }
+        $target = [string]$e.TabPage.Text
+        if ($target -eq '抓包' -and $script:Running.Count -gt 0) {
+            $e.Cancel = $true
+            [void][System.Windows.Forms.MessageBox]::Show('日志抓取中，请先点击「停止」后再切换到抓包页。', '提示', 'OK', 'Information')
+        } elseif ($target -eq '抓日志' -and $script:RunningCap.Count -gt 0) {
+            $e.Cancel = $true
+            [void][System.Windows.Forms.MessageBox]::Show('抓包进行中，请先点击「停止」后再切换到抓日志页。', '提示', 'OK', 'Information')
+        }
+    })
+
     $lblMsg = New-Object System.Windows.Forms.Label
     $lblMsg.Dock = 'Fill'
     $lblMsg.TextAlign = 'MiddleLeft'
@@ -2915,8 +2938,9 @@ function New-MainForm {
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 1000
     $timer.Add_Tick({
-        # 空闲时没有进程状态可变，跳过刷新以免无意义重绘
-        if ($script:Running.Count -gt 0 -or $script:RunningCap.Count -gt 0) { Refresh-Status; Refresh-CapStatus }
+        # 两个 Refresh 内部只对确有变化的节点重绘，这里无条件刷新，避免某条路径漏刷后状态残留
+        Refresh-Status
+        Refresh-CapStatus
     })
     $script:timer = $timer
 
