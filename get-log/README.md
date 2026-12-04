@@ -6,7 +6,7 @@
 
 - Windows 10/11
 - PowerShell 5.1（系统自带）
-- OpenSSH 客户端（`ssh.exe`，Win10 1809+ 默认自带；抓包还需要 `scp.exe`）
+- OpenSSH 客户端（`ssh.exe`，抓包还需要 `scp.exe`）；**需 8.4 及以上**，密码登录依赖 `SSH_ASKPASS_REQUIRE=force`，Win10 1809 自带的 7.7p1 会卡在密码输入
 - 仅在 PowerShell 5.1 验证；PowerShell 7 未验证（WinForms 行为不同，建议用 5.1）
 
 ## 目录结构
@@ -123,7 +123,7 @@ Copy-Item config\config.sample.psd1 config\config.psd1
 ## 登录认证
 
 - 密钥登录（`auth='key'`）：使用 `BatchMode=yes`，不交互；`identity` 留空时用默认私钥。
-- 密码登录（`auth='password'`）：通过 `SSH_ASKPASS` + `bin/askpass.cmd` 自动应答，密码从配置读取，不落命令行。
+- 密码登录（`auth='password'`）：通过 `SSH_ASKPASS` + `bin/askpass.cmd` 自动应答，密码从配置读取，不落命令行。依赖客户端 OpenSSH ≥ 8.4（`SSH_ASKPASS_REQUIRE=force`）；低于该版本时 ssh 会在隐藏控制台上等待手输密码，表现为抓取无输出、结束抓包超时、scp 不结束，此时请升级 OpenSSH 或改用密钥登录。
 - 主机指纹：使用 `StrictHostKeyChecking=accept-new`，首次自动接受；服务器换过指纹需手动清理本机 `known_hosts`。
 - 连接参数：`ConnectTimeout=10`、`ServerAliveInterval=15`、`ServerAliveCountMax=3`。
 
@@ -249,6 +249,7 @@ Invoke-Pester -Path .\get-log\tests\cases\GetLog.Tests.ps1
 
 - **无法执行 .vbs**：部分环境禁用 Windows Script Host，改用 bat 兜底入口（会保留控制台窗口，报错可直接看到）：启动面板用 `bin\start.bat`，自动化测试用 `tests\bin\run-tests.bat`。
 - **提示未找到 ssh.exe**：安装 OpenSSH 客户端后重试。
+- **密码登录一直卡住 / 抓日志为空 / 结束抓包超时**：先看客户端版本（`ssh -V`）。密码登录需要 OpenSSH ≥ 8.4，Win10 1809 自带的 7.7p1 不支持 `SSH_ASKPASS_REQUIRE`，会在隐藏控制台等待密码输入。升级 OpenSSH（并确保 `ssh.exe`、`scp.exe` 同版本、PATH 优先）或改用密钥登录。
 - **首次连接密码登录失败**：程序使用 `StrictHostKeyChecking=accept-new` 自动接受新主机指纹；若服务器改过指纹，需要手动清理 `known_hosts`。
 - **配置报错**：`logs/app.log` 会记录校验未通过的明细。
 - **抓包下载失败**：确认本地有 `scp.exe`、远端有 `tcpdump`，失败原因见 `logs/app.log` 与进度对话框提示。
